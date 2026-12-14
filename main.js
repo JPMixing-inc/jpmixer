@@ -141,6 +141,7 @@ const UPDATE_FEED = TEST_UPDATE_FEED || `https://api.github.com/repos/${GITHUB_R
 const BETA_UPDATE_FEED = TEST_UPDATE_FEED || `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
 const isBetaBuild = () => /-/.test(app.getVersion());
 let updateInProgress = false;
+const tooNewForThisMac = new Map(); // version -> the macOS it needs, learned from its download
 
 function updateCheckFailed(silent) {
   if (!silent) showPrompt({ type: 'error', title: 'Update Check Failed', message: 'Could not reach GitHub. Check your internet connection.', buttons: ['OK'] });
@@ -169,6 +170,16 @@ async function checkForUpdates(silent = false) {
   if (!latest || compareVersions(latest, current) <= 0) {
     if (!silent) showPrompt({ type: 'info', title: 'Up to Date', message: `JPMixer ${current} is the latest version.`, buttons: ['OK'] });
     return;
+  }
+  // A release that needs a newer macOS than this Mac has isn't offered: it
+  // wouldn't open here (see updater.js)
+  if (process.platform === 'darwin') {
+    const need = updater.neededMacOS(release.body) || tooNewForThisMac.get(latest);
+    const have = updater.macOSVersion();
+    if (need && have && !updater.versionAtLeast(have, need)) {
+      if (!silent) showPrompt({ type: 'info', title: 'Up to Date for This Mac', message: `JPMixer ${current} is the latest version for this Mac.`, detail: `JPMixer ${latest} needs macOS ${need} or newer, and this Mac has macOS ${have}. To get it, update macOS first.`, buttons: ['OK'] });
+      return;
+    }
   }
 
   const asset = updater.pickAsset(release);
@@ -210,8 +221,11 @@ async function installUpdate(release, asset, version) {
   };
   show(0, 'Downloading…', `Updating to JPMixer ${version}`);
 
-  const workDir = updater.makeWorkDir();
+  // Made inside the try: a temp folder that can't be written left this window
+  // on Downloading… and Check for Updates doing nothing until a restart
+  let workDir = null;
   try {
+    workDir = updater.makeWorkDir();
     const file = path.join(workDir, asset.name.replace(/[^\w.-]/g, '_'));
     const mb = Math.round((asset.size || 0) / 1e6);
     let shown = -1;
@@ -234,7 +248,7 @@ async function installUpdate(release, asset, version) {
       show(null, 'Checking the download…');
       // Once this JPMixer is signed, only an update from the same developer is installed
       const requireTeam = await updater.macSigningTeam(target);
-      const staged = await updater.stageMacApp(file, workDir, version, { requireTeam });
+      const staged = await updater.stageMacApp(file, workDir, version, { requireTeam, systemVersion: updater.macOSVersion() });
       show(1, 'Restarting JPMixer…', `Installing JPMixer ${version}`);
       updater.launchMacSwap({ pid: process.pid, target, staged, workDir });
     } else {
@@ -246,8 +260,14 @@ async function installUpdate(release, asset, version) {
   } catch (err) {
     updateInProgress = false;
     if (!win.isDestroyed()) win.destroy();
-    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch (_) {}
+    if (workDir) { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch (_) {} }
     console.error('[JPMixer] Update failed:', err);
+    if (err && err.code === 'NEEDS_NEWER_MAC') {
+      const need = (/macOS ([\d.]+) or newer/.exec(err.message) || [])[1];
+      if (need) tooNewForThisMac.set(version, need); // not offered again this session
+      await showPrompt({ type: 'info', title: 'Needs a Newer macOS', message: `JPMixer ${version} needs a newer macOS.`, detail: `${err.message}\n\nNothing was changed.`, buttons: ['OK'] });
+      return;
+    }
     const { response } = await showPrompt({
       type: 'error', title: 'Update Failed', message: 'JPMixer couldn’t install the update.',
       detail: `${err.message}\n\nNothing was changed. You can download it from GitHub instead.`,
@@ -369,6 +389,13 @@ app.whenReady().then(async () => {
     s.setServerErrorCallback(handleServerError);
     s.setOscTrafficCallback(broadcastOscTraffic);
   }
+  // dLive: the console's mixes changed and the settings kept by mix number
+  // moved with them (mix-remap.js). The Shure plugin keeps each mic's mix in
+  // memory, and an open Settings window has the old numbers: both are told.
+  dliveServer.setMixesRenumberedCallback(() => {
+    try { require('./src/server/integrations').applyConfig(config.getAll()); } catch (_) {}
+    if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.webContents.send('mixes-renumbered');
+  });
 
   syncOpenAtLoginFromOs();
   require('./src/server/branding').pruneLogos(); // uploaded in Settings but never saved
@@ -391,8 +418,13 @@ app.whenReady().then(async () => {
     if (off.length) console.log(`[JPMixer] Allow plugins was off: turned off ${off.join(', ')} (each can be turned on in Settings → Plugins)`);
     config.save({ ...config.getAll(), pluginsEnabled: true });
   }
-  // Plugins that are on (Settings → Plugins), each in its own process
-  require('./src/server/plugins').start({ ...pluginProviders });
+  // Plugins that are on (Settings → Plugins), each in its own process. Then
+  // JPMixer's own plugins that are older than the copies this version comes
+  // with, and unchanged, are updated to them (settings and data kept)
+  Promise.resolve(require('./src/server/plugins').start({ ...pluginProviders }))
+    .then(() => require('./src/server/plugins').updateOfficialFromBundled((msg) => console.log('[JPMixer] ' + msg)))
+    .then((updated) => { if (Object.keys(updated || {}).length) notifyPluginsChanged(); })
+    .catch((e) => console.error('[JPMixer] updating plugins from the copies with JPMixer:', e.message));
   // Moving over from a version where they were built in: each one that's on
   // gets its plugin from the copy that comes with JPMixer (no internet needed)
   require('./src/server/integrations').moveOver(config.getAll(), undefined, { fromCatalog: installIntegrationFromCatalog })
@@ -400,6 +432,8 @@ app.whenReady().then(async () => {
     .catch((e) => console.error('[JPMixer] moving integrations over:', e.message));
   // Updates for installed plugins (checkPluginUpdates)
   setTimeout(checkPluginUpdates, 60 * 1000);
+  // Downloads left by earlier app updates (Windows kept every installer)
+  setTimeout(() => { try { const n = updater.removeOldWorkDirs(); if (n) console.log(`[JPMixer] Removed ${n} leftover update download${n === 1 ? '' : 's'}`); } catch (_) {} }, 30 * 1000);
   setInterval(checkPluginUpdates, 6 * 60 * 60 * 1000);
   // Settings → Performance: measured from launch, so its peaks cover the service
   require('./src/server/system-stats').start({ pluginProcesses: () => require('./src/server/plugins').processes(), backupsDir: () => autoBackup.backupsDir() });
@@ -439,7 +473,11 @@ app.on('before-quit', (e) => {
   const desk = serverRunning && server ? stopServer() : Promise.resolve();
   Promise.race([Promise.all([desk, plugins]), new Promise(r => setTimeout(r, 1800))])
     .catch((err) => console.error('[JPMixer] Stop on quit failed:', err))
-    .finally(() => app.exit(0));
+    .finally(() => {
+      // A plugin still running after the wait is stuck: don't leave it behind
+      try { require('./src/server/plugins').killAll(); } catch (_) {}
+      app.exit(0);
+    });
 });
 
 // ─── Tray ────────────────────────────────────────────────────────────────────
@@ -915,9 +953,15 @@ ipcMain.handle('setup-port-80', async (_, serverPort) => {
     catch (e) { try { fs.rmSync(tmpDir, { recursive: true }); } catch (_) {} return { ok: false, error: e.message }; }
 
     return new Promise(resolve => {
-      const escaped = scriptPath.replace(/\\/g, '\\\\');
-      exec(
-        `powershell -NoProfile -Command "Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \\"${escaped}\\"' -Verb RunAs -Wait"`,
+      // Straight to PowerShell, not through cmd, and the command encoded (no
+      // quoting to get wrong): a temp path with an apostrophe (a user named
+      // O'Brien) broke the old command line. In PowerShell's single quotes an
+      // apostrophe is doubled; the double quotes keep a path with spaces one
+      // argument for the elevated PowerShell.
+      const command = `Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '"${scriptPath.replace(/'/g, "''")}"') -Verb RunAs -Wait`;
+      require('child_process').execFile('powershell',
+        ['-NoProfile', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
+        { windowsHide: true },
         (err, _out, stderr) => {
           try { fs.rmSync(tmpDir, { recursive: true }); } catch (_) {}
           resolve({ ok: !err, error: err ? (stderr || err.message) : null });
@@ -1219,7 +1263,7 @@ ipcMain.handle('plugins-confirm-enable', async (_e, id) => {
   const { response } = await showPrompt({
     type: 'warning', title: 'Turn on a plugin', buttons: ['Turn On', 'Cancel'], defaultId: 1, cancelId: 1,
     message: `Turn on ${m.name}${m.author ? ` by ${m.author}` : ''}?`,
-    detail: `It can:\n${can}\n\nIt also runs its own code on this computer and can use the network. It can’t read JPMixer’s settings or passwords, or open other programs. Only turn on plugins from someone you trust.`,
+    detail: `It can:\n${can}\n\nIt also runs its own code on this computer and can use the network, including connecting to JPMixer the way a phone does. JPMixer keeps it away from its settings and passwords and from other programs, but that isn’t a guarantee against a plugin written to get round it. Only turn on plugins from someone you trust.`,
   });
   return { ok: response === 0 };
 });
@@ -1236,6 +1280,14 @@ async function confirmAndInstall(opened, origin) {
     const approved = origin === 'catalog' || origin === 'bundled';
     const replacing = opened.existing
       ? `This replaces ${opened.existing.name}${opened.existing.version ? ` ${opened.existing.version}` : ''}. Its settings are kept.\n\n` : '';
+    // Replacing one that's on: it stays on only from the approved list and
+    // asking for nothing new (plugins.js replaceKeepsOn)
+    // (an integration's plugin follows its switch in Settings instead)
+    const wasOn = plugins().list().some((p) => p.id === m.id && p.enabled);
+    const staysOn = plugins().isIntegrationId(m.id) ? wasOn : !!opened.existing && plugins().replaceKeepsOn(m.id, m, origin);
+    const onOff = staysOn ? 'It stays on.'
+      : opened.existing && wasOn ? 'It’s turned off until you turn it on again.'
+      : 'It stays off until you turn it on.';
     const { response } = await showPrompt({
       type: approved ? 'question' : 'warning',
       title: opened.existing ? 'Update plugin' : 'Install plugin',
@@ -1245,7 +1297,7 @@ async function confirmAndInstall(opened, origin) {
         ? 'It’s one of JPMixer’s own plugins, installed from the copy that comes with JPMixer.'
         : approved
         ? 'It’s on JPMixer’s list of approved plugins.'
-        : 'It isn’t on JPMixer’s list of approved plugins, so nobody has reviewed it. Only install it if you trust whoever made it.'} It stays off until you turn it on.`,
+        : 'It isn’t on JPMixer’s list of approved plugins, so nobody has reviewed it. Only install it if you trust whoever made it.'} ${onOff}`,
     });
     if (response !== 0) return { ok: false, canceled: true };
     const result = await plugins().install(opened.folder, { origin });

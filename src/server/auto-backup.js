@@ -18,7 +18,7 @@ const BACKUP_VERSION = 2;
 // files get copied to USB sticks and other computers. Auto-backups keep
 // them: they sit next to config.json and are what recovers it if it breaks.
 // A restore without these keeps the credentials already on this Mac.
-const CREDENTIAL_KEYS = ['pcoAppId', 'pcoSecret', 'dlivePassword', 'apiToken', 'fohAccessCode', 'consoleAccessCode', 'smaartPassword'];
+const CREDENTIAL_KEYS = ['pcoAppId', 'pcoSecret', 'dliveUsername', 'dlivePassword', 'apiToken', 'fohAccessCode', 'consoleAccessCode', 'smaartPassword'];
 
 function buildBackupData({ includeCredentials = true } = {}) {
   const cfg = config.getAll();
@@ -37,7 +37,8 @@ function buildBackupData({ includeCredentials = true } = {}) {
     homeLayouts: require('./home-layouts').getAll(), // Home page layouts per team member
     deviceStage: require('./device-stage').getAll(), // the Devices page stage arrangement
     consoleNames: require('./console-names').getAll(), // the console's channel and mix names, remembered
-    plugins: require('./plugins').backupAll({ includeCredentials }) // which plugins are on, and their settings
+    plugins: require('./plugins').backupAll({ includeCredentials }), // which plugins are on, and their settings
+    pluginData: require('./plugins').backupData({ includeCredentials }) // Patch's patch and Custom Pages' pages
   };
 }
 

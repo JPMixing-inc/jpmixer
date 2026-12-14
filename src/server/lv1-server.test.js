@@ -629,3 +629,30 @@ test('an unmute LV1 couldn\'t be sent before JPMixer stopped reaches it the next
   assert.ok(await until(() => fake.state.on['3:0'] === true), 'the unmute landed');
   assert.ok(!fs.existsSync(path.join(process.env.JPM_TEST_USERDATA, 'lv1-unsent-releases.json')), 'and isn\'t kept any more');
 });
+
+test('LV1: a muted or soloed channel hidden from its mix is let go; shown again, it\'s back', async (t) => {
+  const fake = fakeLv1();
+  await new Promise(r => fake.server.listen(0, '127.0.0.1', r));
+  let connected = null;
+  server.setConsoleStatusCallback(s => { connected = s; });
+  const cfg = { serverPort: 18242, deskIp: '127.0.0.1', lv1Port: fake.server.address().port, channels: 16, auxes: 8 };
+  server.start(cfg);
+  t.after(async () => { await server.stop(); for (const s of fake.sockets) s.destroy(); fake.server.close(); });
+  assert.ok(await until(() => connected === true));
+  const a = phone(cfg.serverPort);
+  await a.opened;
+  assert.ok(await until(() => a.got.some(j => j.config)));
+  // LV1's sends are 0-based: '3:0' is ch 4 in mix 1
+  a.send(JSON.stringify({ type: 'set-mute', aux: 1, ch: 4, muted: true }));
+  assert.ok(await until(() => fake.state.on['3:0'] === false), 'muted');
+  server.applyConfigLive({ ...cfg, channelOverrides: { 4: { enabled: false } } });
+  assert.ok(await until(() => fake.state.on['3:0'] === true), 'hidden: back on');
+  server.applyConfigLive(cfg);
+  assert.ok(await until(() => fake.state.on['3:0'] === false), 'shown: muted again');
+  a.send(JSON.stringify({ type: 'set-mute', aux: 1, ch: 4, muted: false }));
+  a.send(JSON.stringify({ type: 'set-solo', aux: 1, ch: 2, soloed: true }));
+  assert.ok(await until(() => fake.state.on['0:0'] === false), 'soloed: the rest off');
+  server.applyConfigLive({ ...cfg, channelOverrides: { 2: { enabled: false } } });
+  assert.ok(await until(() => fake.state.on['0:0'] === true), 'the hidden solo no longer holds the mix');
+  a.close();
+});

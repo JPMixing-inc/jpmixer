@@ -800,6 +800,7 @@ body.snapshotEditOpen .snapshot-edit-panel { display: flex; }
   color: rgb(var(--tint));
 }
 .snapshot-edit-save:active { background: rgba(var(--tint), 0.25); }
+.snapshot-edit-save:disabled { opacity: .45; cursor: default; }
 
 /* ── EQ button (topbar) ── */
 

@@ -148,6 +148,11 @@ const DEFAULTS = {
   // Shure wireless (shure-wireless.js): receivers remembered, and which mix each channel belongs to
   wirelessKnown: [], // [{ id, ip, model }] every receiver seen; saved by shure-wireless.js
   wirelessAux: {},   // { "id/channel": aux }
+  // dLive: the console's mixes the settings above were made for, by what each
+  // is ("m3" mono aux 3, "s1" stereo aux 1), and settings for mixes the
+  // console no longer has, set aside until it does (mix-remap.js)
+  dliveMixLayout: [],
+  dliveParked: {},
   smaartEnabled: false,
   // Plugins (plugins.js): which ones are on, and their settings, are in
   // plugins.json. This was the Allow plugins switch; since 2.0.15 it only

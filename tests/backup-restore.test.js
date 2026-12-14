@@ -109,10 +109,10 @@ test('ZIP loader detects extracted files together and a renamed wrapped backup b
 
 test('an export without passwords and keys leaves them out, and restoring it keeps this Mac’s',async t=>{
   const h=harness(t);
-  h.config.save({...h.config.getAll(),dlivePassword:'current-dlive'});
+  h.config.save({...h.config.getAll(),dlivePassword:'current-dlive',dliveUsername:'current-user'});
   const shared=h.autoBackup.buildBackupData({includeCredentials:false});
   const text=JSON.stringify(shared);
-  for(const secret of ['current-app','current-secret','current-token','current-dlive'])assert.equal(text.includes(secret),false,secret+' must not be in a shared export');
+  for(const secret of ['current-app','current-secret','current-token','current-dlive','current-user'])assert.equal(text.includes(secret),false,secret+' must not be in a shared export');
   assert.equal(shared.credentialsIncluded,false);
   assert.equal(shared.config.pcoServiceTypeId,'current-service','the rest of the settings are still there');
   const full=h.autoBackup.buildBackupData();
@@ -120,10 +120,10 @@ test('an export without passwords and keys leaves them out, and restoring it kee
   const data=restore.normalize(plain(shared),'shared.json'),sections=restore.describe(data,'').sections;
   assert(!sections.some(s=>s.id==='pcoCredentials'));
   assert.match(sections.find(s=>s.id==='api').description,/doesn’t include the access token/);
-  h.config.save({...h.config.getAll(),pcoSecret:'other-secret',apiToken:'other-token',dlivePassword:'other-dlive'});
+  h.config.save({...h.config.getAll(),pcoSecret:'other-secret',apiToken:'other-token',dlivePassword:'other-dlive',dliveUsername:'other-user'});
   const result=await restore.apply(data,sections.map(s=>s.id),'merge',h);
   assert.equal(result.ok,true);
-  for(const [key,value] of [['pcoSecret','other-secret'],['apiToken','other-token'],['dlivePassword','other-dlive']])assert.equal(h.config.get(key),value);
+  for(const [key,value] of [['pcoSecret','other-secret'],['apiToken','other-token'],['dlivePassword','other-dlive'],['dliveUsername','other-user']])assert.equal(h.config.get(key),value);
 });
 
 test('settings and backup files are written readable by this account only',t=>{
@@ -299,4 +299,36 @@ test('which plugins are on, and their settings, are in backups (without password
   await restore.apply(restore.normalize(noPasswords,'backup.json'),['plugins'],'merge',h);
   assert.equal(JSON.parse(fs.readFileSync(path.join(h.dir,'plugins.json'),'utf8'))['stage-clock'].settings.pass,'s3cret');
   assert.equal(h.config.get('pcoSecret'),'current-secret','only the chosen section is restored');
+});
+
+test('Patch’s patch and Custom Pages’ pages are in backups; a restore puts them back, and a Custom Pages link keeps this Mac’s key',async t=>{
+  const h=harness(t);
+  const dataDir=(id)=>path.join(h.dir,'plugin-data',id);
+  const write=(id,name,value)=>{fs.mkdirSync(dataDir(id),{recursive:true});fs.writeFileSync(path.join(dataDir(id),name),JSON.stringify(value));};
+  const read=(id,name)=>JSON.parse(fs.readFileSync(path.join(dataDir(id),name),'utf8'));
+  const page=(id,key,name)=>({id,key,name,enabled:true,faders:[],mutes:false,companion:false,columns:4,rows:2});
+  write('patch','patch.json',{rev:3,boxes:[{model:'d-rack',name:'Stage left',ports:{}}],summary:null});
+  write('custom-pages','pages.json',{pages:[page('a1b2c3d4e5','K'.repeat(24),'Drums'),page('f6a7b8c9d0','Q'.repeat(24),'Keys')]});
+  const full=h.autoBackup.buildBackupData();
+  assert.equal(full.pluginData.patch.boxes[0].name,'Stage left');
+  assert.equal(full.pluginData['custom-pages'].pages[0].key,'K'.repeat(24));
+  const shared=h.autoBackup.buildBackupData({includeCredentials:false});
+  assert.equal(JSON.stringify(shared.pluginData).includes('K'.repeat(24)),false,'a page link’s key is left out of an export without passwords');
+  // Changed since
+  write('patch','patch.json',{rev:9,boxes:[],summary:null});
+  write('custom-pages','pages.json',{pages:[page('a1b2c3d4e5','Z'.repeat(24),'Drums renamed')]});
+  const data=restore.normalize(plain(shared),'backup.json');
+  const section=restore.describe(data,'').sections.find(s=>s.id==='pluginData');
+  assert.match(section.description,/Patch’s patch \(1 stage box\) and Custom Pages’ pages \(2\)/);
+  const result=await restore.apply(data,['pluginData'],'merge',h);
+  assert.equal(result.ok,true);assert.equal(result.pluginsChanged,true);
+  assert.equal(read('patch','patch.json').boxes[0].name,'Stage left');
+  const pages=read('custom-pages','pages.json').pages;
+  assert.deepEqual(pages.map(p=>p.name),['Drums','Keys']);
+  assert.equal(pages[0].key,'Z'.repeat(24),'the same page keeps the link it has on this Mac');
+  assert.match(pages[1].key,/^[A-Za-z0-9_-]{24}$/,'a page new here gets a new link');
+  assert.notEqual(pages[1].key,'Q'.repeat(24));
+  // Junk is left out
+  const junk=restore.normalize({...plain(full),pluginData:{patch:{boxes:'no'},'../evil':{x:1},'custom-pages':{pages:[]}}},'backup.json');
+  assert.deepEqual(Object.keys(junk.pluginData),['custom-pages']);
 });

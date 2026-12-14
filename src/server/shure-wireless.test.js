@@ -327,3 +327,22 @@ test('a receiver seen just before JPMixer quits is still saved', () => {
     assert.deepEqual(saves[0].wirelessKnown, [{ id: 'DD4D3D11', ip: '192.168.1.41', model: 'QLXD4' }]);
   } finally { wireless.setSaver(null); wireless._noDiscovery(false); }
 });
+
+test('made-up announcements can’t grow the receivers remembered without end', () => {
+  wireless._noDiscovery(true);
+  wireless.applyConfig({ wirelessEnabled: true, wirelessReceivers: [], wirelessKnown: [] });
+  const fake = (n) => {
+    const ip = `10.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}`;
+    const cid = n.toString(16).toUpperCase().padStart(8, '0');
+    const body = `(cid=${cid}-0000-11DD-A000-000EDDCCCCCC),(acn-fctn=QLXD4),(csl-esta.dmp=esta.sdt/${ip}:57383)`;
+    return [Buffer.concat([Buffer.from([2, 7, 0, 1, 0x39, 0, 0, 0, 0, 0, 0x22, 0x3d, 0, 2, 0x65, 0x6e, 0, 0, 1, 0x24]), Buffer.from(body, 'latin1'), Buffer.from([0])]), ip];
+  };
+  for (let n = 1; n <= 1000; n++) wireless._announce(...fake(n));
+  const found = wireless.getStatus().discovered;
+  assert.ok(found.length <= 400, `${found.length} listed`);
+  assert.ok(found.some((f) => f.ip === '10.0.3.232'), 'the newest is kept');
+  const long = Buffer.from(fake(5000)[0].toString('latin1').replace('QLXD4', 'Q'.repeat(100)), 'latin1');
+  wireless._announce(long, '10.0.19.136');
+  assert.equal(wireless.getStatus().discovered.some((f) => f.ip === '10.0.19.136'), false, 'a model name far too long for one is ignored');
+  wireless.applyConfig({ wirelessEnabled: false });
+});

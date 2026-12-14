@@ -103,6 +103,17 @@ function hasAccess(req, kind) {
 const UNLOCK_TRIES = 8, UNLOCK_WINDOW_MS = 5 * 60 * 1000;
 const unlockTries = new Map(); // kind:address -> { count, resetAt }
 const clientAddress = (req) => String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+// One device can have many IPv6 addresses (it can make up new ones at will):
+// those on the same network (/64) count as one, or a device could take 8
+// fresh guesses from each address it made up
+function addressGroup(address) {
+  if (!address.includes(':')) return address;
+  const [head, tail = ''] = address.split('%')[0].split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const full = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return full.slice(0, 4).map((h) => (parseInt(h, 16) || 0).toString(16)).join(':') + '::/64';
+}
 function tooManyTries(key) {
   const now = Date.now();
   if (unlockTries.size > 500) for (const [k, v] of unlockTries) if (v.resetAt < now) unlockTries.delete(k);
@@ -111,15 +122,31 @@ function tooManyTries(key) {
   entry.count++;
   return entry.count > UNLOCK_TRIES;
 }
+// And wrong guesses from everywhere together, for each code: several devices
+// (or one using many addresses) could otherwise try every 4-digit code in
+// minutes. Over the limit, nobody can unlock for the rest of the 10 minutes;
+// devices already unlocked keep their cookie, and this computer needs no code.
+const WRONG_TOTAL = 30, WRONG_WINDOW_MS = 10 * 60 * 1000;
+const wrongGuesses = new Map(); // kind -> { count, resetAt }
+function lockedForAll(kind) {
+  const entry = wrongGuesses.get(kind);
+  return !!entry && entry.resetAt >= Date.now() && entry.count >= WRONG_TOTAL;
+}
+function noteWrong(kind) {
+  const now = Date.now();
+  const entry = wrongGuesses.get(kind);
+  if (!entry || entry.resetAt < now) wrongGuesses.set(kind, { count: 1, resetAt: now + WRONG_WINDOW_MS });
+  else entry.count++;
+}
 // POST <path> { code }: the right code sets that code's cookie
 function unlock(kind) {
   return (req, res) => {
     res.set('Cache-Control', 'no-store');
     const code = codeOf(kind);
     if (!code) { res.json({ ok: true }); return; }
-    const key = `${kind}:${clientAddress(req)}`;
-    if (tooManyTries(key)) { res.status(429).json({ ok: false, error: 'Too many tries. Wait a few minutes and try again.' }); return; }
-    if (!sameText(String((req.body && req.body.code) || '').trim(), code)) { res.status(403).json({ ok: false, error: 'That code isn’t right.' }); return; }
+    const key = `${kind}:${addressGroup(clientAddress(req))}`;
+    if (tooManyTries(key) || lockedForAll(kind)) { res.status(429).json({ ok: false, error: 'Too many tries. Wait a few minutes and try again.' }); return; }
+    if (!sameText(String((req.body && req.body.code) || '').trim(), code)) { noteWrong(kind); res.status(403).json({ ok: false, error: 'That code isn’t right.' }); return; }
     unlockTries.delete(key);
     res.set('Set-Cookie', `${KINDS[kind].cookie}=${cookieFor(kind, code)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${ONE_YEAR_S}`);
     res.json({ ok: true });
@@ -151,5 +178,6 @@ function consoleMessageAllowed(ws, msg) {
 module.exports = {
   LOCAL_COOKIE, localPass, fromThisComputer, oneTimeLink, mountOneTimeLinks,
   hasAccess, unlock, codeOf, mountConsoleAccess, noteSocket, consoleMessageAllowed, CONSOLE_MESSAGES,
-  readCookie, sameText, clientAddress,
+  readCookie, sameText, clientAddress, addressGroup,
+  _resetGuesses: () => { unlockTries.clear(); wrongGuesses.clear(); },
 };

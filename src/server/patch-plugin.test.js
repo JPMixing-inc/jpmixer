@@ -359,26 +359,30 @@ test('the plugin keeps one patch for every screen: each change on its own, two s
     await assert.rejects(plugins.callPage('patch', 'change', { ops: Array.from({ length: 201 }, (_, i) => ({ op: 'setPort', box: 'b1', key: `in.${(i % 32) + 1}`, port: { name: 'x' } })) }), /Too many changes/);
     // The card counts the saved patch itself: Kick (in 1) and out 1 of the D-Rack's 40, then Kick twice
     const card = () => plugins.cards().find((c) => c.id === 'patch')?.card;
+    const allRows = () => [...(card()?.rows || []), ...(card()?.sections || []).flatMap((x) => x.rows)];
+    const findSection = () => (card()?.sections || []).find((x) => x.title.startsWith('Find: '));
     await until(() => card() && card().value === '2' && card().unit === 'of 40');
     await plugins.callPage('patch', 'change', { ops: [{ op: 'setPort', box: 'b1', key: 'in.3', port: { src: { kind: 'ch', n: 1 } } }] });
-    await until(() => card() && card().rows.some((r) => r.label === 'Ch 1 · Kick' && r.value === 'patched twice'));
+    await until(() => card() && allRows().some((r) => r.label === 'Ch 1 · Kick' && r.value === 'patched twice'));
     await plugins.callPage('patch', 'change', { ops: [{ op: 'setPort', box: 'b1', key: 'in.3', port: null }] });
     // Find on the card: by name and by number, then Done
     const cardId = plugins.cards().find((c) => c.id === 'patch').cardId;
     assert.ok(card().input && card().input.id === 'find', 'the card has a Find box');
     assert.deepEqual(card().buttons.map((b) => [b.id, b.label, b.page, b.href]), [['open', 'Open Patch', true, '/p/patch/']], 'Open Patch opens its own page');
+    assert.equal(card().rows.length, 0, 'Open Patch and Find come before any rows (the boxes are a section below)');
+    assert.equal(card().sections.at(-1).title, 'Stage boxes');
     assert.equal(plugins.pressCard(cardId, 'open').ok, false, 'a page button isn’t pressed through to the plugin');
     assert.deepEqual(plugins.pressCard(cardId, 'find', 'kick'), { ok: true });
-    await until(() => card().sections && card().sections[0] && card().sections[0].rows.some((r) => r.label === 'Ch 1 · Kick' && r.value.startsWith('Stage right · Input 1')));
+    await until(() => findSection() && findSection().rows.some((r) => r.label === 'Ch 1 · Kick' && r.value.startsWith('Stage right · Input 1')));
     plugins.pressCard(cardId, 'find', '1');
-    await until(() => card().sections && card().sections[0].title === 'Find: 1' && card().sections[0].rows.length === 1);
+    await until(() => findSection() && findSection().title === 'Find: 1' && findSection().rows.length === 1);
     assert.deepEqual(plugins.pressCard(cardId, 'clear'), { ok: true });
-    await until(() => card() && !(card().sections || []).length);
+    await until(() => card() && !findSection());
     // Kick needs 48V: warned when the console has it off
     desk.channels[0].phantom = false;
-    await until(() => card() && card().rows.some((r) => r.label === 'Ch 1 · Kick' && r.value === 'needs 48V · off'));
+    await until(() => card() && allRows().some((r) => r.label === 'Ch 1 · Kick' && r.value === 'needs 48V · off'));
     desk.channels[0].phantom = true;
-    await until(() => card() && !card().rows.some((r) => r.value === 'needs 48V · off'));
+    await until(() => card() && !allRows().some((r) => r.value === 'needs 48V · off'));
 
     // Turned off in Settings: no card
     plugins.save({ patch: { settings: { fohCard: false } } });
@@ -432,4 +436,36 @@ test('a saved patch that can’t be read is kept, never saved over', async () =>
   } finally {
     await plugins.stopAll();
   }
+});
+
+test('damaged show files are refused instead of freezing the page', async () => {
+  // A dLive show whose first file says its size is negative: reading went back to the same header forever
+  const sandbox = { window: {}, TextDecoder, TextEncoder, Blob, Response, DecompressionStream };
+  for (const f of ['boxes.js', 'dlive-show.js']) vm.runInNewContext(fs.readFileSync(path.join(SOURCE, 'page', f), 'utf8'), sandbox);
+  const header = Buffer.alloc(512);
+  header.write('Show/a.dat', 0, 'latin1');
+  header.write('-1000\0', 124, 'latin1');
+  header[156] = 48;
+  const gz = require('zlib').gzipSync(Buffer.concat([header, Buffer.alloc(1024)]));
+  await assert.rejects(sandbox.window.PatchDLive.read(gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.length)), /damaged/);
+
+  // An LV1 session whose table pages each point four times at the next one,
+  // 28 deep: no loop, but 4^28 visits to the same few pages
+  const sq = { window: {}, TextDecoder };
+  vm.runInNewContext(fs.readFileSync(path.join(SOURCE, 'page', 'sqlite.js'), 'utf8'), sq);
+  const PAGES = 29, SIZE = 512;
+  const db = Buffer.alloc(PAGES * SIZE);
+  db.write('SQLite format 3\0', 0, 'latin1');
+  db.writeUInt16BE(SIZE, 16);
+  for (let n = 1; n <= PAGES; n++) {
+    const base = (n - 1) * SIZE, h = base + (n === 1 ? 100 : 0);
+    if (n === PAGES) { db[h] = 0x0d; continue; } // the last: a leaf with no rows
+    db[h] = 0x05;
+    db.writeUInt16BE(3, h + 3);
+    db.writeUInt32BE(n + 1, h + 8);
+    for (let i = 0; i < 3; i++) { const c = 300 + i * 8; db.writeUInt16BE(c, h + 12 + i * 2); db.writeUInt32BE(n + 1, base + c); db[base + c + 4] = 1; }
+  }
+  const started = Date.now();
+  assert.throws(() => sq.window.PatchSQLite.open(db).rows('anything'), /damaged/);
+  assert.ok(Date.now() - started < 1000);
 });

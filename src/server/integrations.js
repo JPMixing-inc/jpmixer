@@ -18,11 +18,7 @@
 const plugins = require('./plugins');
 
 // > 0 when version a is newer than b (x.y.z)
-function newer(a, b) {
-  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0), pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
-  return 0;
-}
+const newer = (a, b) => plugins.versionNewer(a, b);
 
 // Each integration: the switch that turns it on, and every config key it reads
 const INTEGRATIONS = {

@@ -59,6 +59,9 @@
       const name = str(o, 100);
       if (!name) break;
       const size = parseInt(str(o + 124, 12).trim() || '0', 8) || 0;
+      // A negative size went back to the same header, over and over (the
+      // page froze)
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('The show file looks damaged.');
       const type = bytes[o + 156];
       const prefix = str(o + 257, 6).startsWith('ustar') ? str(o + 345, 155) : '';
       o += 512;

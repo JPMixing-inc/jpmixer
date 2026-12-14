@@ -50,6 +50,7 @@ const { mountPerformerAssignments } = require('./performer-assignments');
 const { mountFoh } = require('./foh');
 const { WingClient } = require('./wing-client');
 const { createPacedWriter } = require('./paced-writer');
+const { unsentReleases } = require('./unsent-releases');
 // Presets, mute/solo and their on/off queries go through this — see
 // paced-writer.js. A musician's own fader/pan move stays direct.
 const pacer = createPacedWriter();
@@ -88,6 +89,10 @@ const silencedSends = new Map();
 // when. UDP to a console that's gone just vanishes, so these are sent again
 // when it's back; an unmute during a drop used to leave the send off.
 const recentReleases = new Map();
+// Releases that couldn't reach the console before JPMixer stopped (a quit, or
+// a Save & Apply restart, while it was away): kept in a file and switched on
+// the next time JPMixer reaches it (see unsent-releases.js)
+const keptReleases = unsentReleases('wing', (type, detail) => logEvent(type, detail));
 
 function levelKey(ch, aux) { return `${ch}:${aux}`; }
 function sliderToAzimuth(v) { return (v - 0.5) * 200; } // WING's pan runs -100 (left) to +100 (right); KLANG's ±90 is an angle
@@ -224,12 +229,11 @@ function setAuxLabel(n, label) {
 // "pre-mute level" at all.
 function applySilencing(aux) {
   if (!wing) return;
-  const anySolo = Object.values(soloState[aux] || {}).some(v => v);
+  // A channel hidden from the mix's phones has no mute or solo there (shared-handlers.js silencer)
+  const off = shared.silencer(serverCfg, muteState, soloState, aux, serverCfg.channels || 40);
   for (let ch = 1; ch <= (serverCfg.channels || 40); ch++) {
     const key = levelKey(ch, aux);
-    const muted = !!(muteState[aux]?.[ch]);
-    const soloed = !!(soloState[aux]?.[ch]);
-    const silenced = muted || (anySolo && !soloed);
+    const silenced = off(ch);
     const entry = silencedSends.get(key);
     if (silenced && !entry) {
       // Ask first: a send the engineer had switched off must stay off when
@@ -292,6 +296,7 @@ function start(cfg) {
   nameCache.clear();
   silencedSends.clear();
   recentReleases.clear();
+  keptReleases.load();
   Object.keys(muteState).forEach(k => delete muteState[k]);
   Object.keys(soloState).forEach(k => delete soloState[k]);
 
@@ -344,6 +349,8 @@ function start(cfg) {
     ws.on('message', shared.guarded(logEvent, (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch (_) { return; }
+      msg = shared.tidyMessage(msg);
+      if (!msg) return;
 
       if (msg.type === 'pong') { ws._lastPong = Date.now(); return; }
       // The Console Controller's messages (here, the ‹ › scene buttons) need its code (Settings → Pages)
@@ -463,7 +470,9 @@ function start(cfg) {
       // upper bound on ch/aux, and Infinity/huge dB values were sent as-is.
       if (ch > (serverCfg.channels || 40) || aux > (serverCfg.auxes || 16)) return;
       const val = kind === 'pan' ? Math.max(0, Math.min(1, rawVal)) : Math.max(-150, Math.min(10, rawVal));
-      oscMsg.args = [val, ...oscMsg.args.slice(1)];
+      // Only the address and the value go on to the other pages: the phone's
+      // whole object used to, so a field added to it (a "config") reached them all
+      const out = { address: oscMsg.address, args: [val] };
 
       const key = levelKey(ch, aux);
 
@@ -471,7 +480,7 @@ function start(cfg) {
         panCache.set(key, val);
         pacer.cancel(`pan:${ch}:${aux}`); // supersedes a queued preset write
         wing && wing.setSendPan(ch, aux, sliderToAzimuth(val));
-        broadcastToClients(oscMsg, ws);
+        broadcastToClients(out, ws);
         ws._lastActivityAt = Date.now();
         shared.broadcastActivity(connections, { type: 'device-activity', deviceId: ws._deviceId || null, aux, channel: ch, kind: 'pan', direction: val < 0.5 ? 'left' : val > 0.5 ? 'right' : null }, ws);
         return;
@@ -481,7 +490,7 @@ function start(cfg) {
       levelCache.set(key, val);
       pacer.cancel(`lvl:${ch}:${aux}`); // supersedes a queued preset write
       wing && wing.setSendLevel(ch, aux, val);
-      broadcastToClients(oscMsg, ws);
+      broadcastToClients(out, ws);
 
       ws._lastActivityAt = Date.now();
       let direction = null;
@@ -551,6 +560,12 @@ async function checkLiveness(client, first) {
     }
     recentReleases.clear();
   }
+  // And those that couldn't reach it before JPMixer last stopped
+  for (const key of keptReleases.take()) {
+    const [ch, aux] = key.split(':').map(Number);
+    if (ch < 1 || ch > (serverCfg.channels || 40) || aux < 1 || aux > (serverCfg.auxes || 16) || silencedSends.has(key)) continue;
+    pacer.write(`kept:${key}`, () => wing && wing.setSendOn(ch, aux, true), true);
+  }
   for (let i = 1; i <= (serverCfg.channels || 40); i++) {
     const ch = i;
     enqueuePrime(async () => {
@@ -575,11 +590,16 @@ function stop() {
   // state, so leaving them off stranded channels silent while phones showed
   // nothing muted, with no way to unmute them.
   if (wing) {
+    const unsent = [...recentReleases.keys()];
     for (const [key, entry] of silencedSends) {
       if (!entry.wasOn) continue;
       const [ch, aux] = key.split(':').map(Number);
       wing.setSendOn(ch, aux, true);
+      unsent.push(key);
     }
+    // The console away: those writes, and the releases still waiting for
+    // it, are kept for the next time JPMixer reaches it
+    keptReleases.save(consoleConnected ? [] : unsent);
   }
   silencedSends.clear();
   // Close on the next turn: UDP sends queued in this tick are dropped if the
@@ -618,8 +638,12 @@ function getAuxNames() { return {}; } // no live bus-name cache maintained in th
 // serverCfg when it runs, so swapping it in and re-sending the layout is
 // enough; phones refill their faders from levelCache, nothing goes to the desk.
 function applyConfigLive(cfg) {
+  const was = shared.silencingKeys(serverCfg, muteState, soloState);
   serverCfg = cfg;
   logEvent('config-live', `pushed to ${connections.length} clients`);
+  // A muted or soloed channel hidden from its mix (or shown again) changes
+  // what's silenced there: worked out again
+  for (const aux of shared.changedMixes(was, shared.silencingKeys(serverCfg, muteState, soloState))) { applySilencing(aux); applyMuteSolo(aux); }
   if (!wss) return;
   const msg = JSON.parse(buildConfig());
   msg.config.liveUpdate = true;

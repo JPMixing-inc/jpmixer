@@ -114,7 +114,7 @@
     {
       "id": "patch",
       "name": "Patch",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "description": "Patch screens for your stage boxes: tap a socket to name it and choose the channel, control group or mix it's patched to. Imports DiGiCo sessions, LV1 sessions and dLive shows. A card on FOH Home finds where anything is patched.",
       "author": "JPMixer",
       "permissions": [
@@ -127,8 +127,8 @@
       "files": [
         {
           "path": "index.js",
-          "size": 16792,
-          "sha256": "53691af22e2fde31987ecd129c7a92b9d121d624db9ebddb53b501d2abd7b90a"
+          "size": 17386,
+          "sha256": "866a7d4e0f352bf99e1e403bbfe9f765bb4e0bbe1f4a7b4378c3c9759a86ffc4"
         },
         {
           "path": "page/app.js",
@@ -147,8 +147,8 @@
         },
         {
           "path": "page/dlive-show.js",
-          "size": 18767,
-          "sha256": "5754179b16bf22b807c80b3c3836674d63476eab736eadaf74fc0fbfc0e0bb9e"
+          "size": 18962,
+          "sha256": "a254cdf8509ca37bbd44f578fa56caca034e14c180d5af3e0898bcce223a4b60"
         },
         {
           "path": "page/index.html",
@@ -162,8 +162,8 @@
         },
         {
           "path": "page/sqlite.js",
-          "size": 6863,
-          "sha256": "4d69b0a282d04775cb4946b13e5c8cf8dc1c385477f996a0f3b3b5293dd308b4"
+          "size": 7199,
+          "sha256": "61c06fe2d19219b2ee81b992aafe941b158622e90177283a87bf8a4885900450"
         },
         {
           "path": "page/style.css",
@@ -173,7 +173,7 @@
         {
           "path": "plugin.json",
           "size": 1006,
-          "sha256": "f79976246e3cb14abd19aa811a89a27455c15a1e0751cea65f604411b034dd2c"
+          "sha256": "2b45fd14276d6061f3462dbd7bb6bc9b7d735df6ea7e43e63b3de91c402a237d"
         },
         {
           "path": "README.md",
@@ -215,7 +215,7 @@
     {
       "id": "shure",
       "name": "Shure wireless",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "description": "Each Shure wireless mic's name, battery and transmitter on FOH Home, the musician's phone, Monitor Engineer and the Green Room. Only reads: it never changes a receiver or turns on its meters.",
       "author": "JPMixer",
       "permissions": [
@@ -232,7 +232,7 @@
         {
           "path": "plugin.json",
           "size": 563,
-          "sha256": "9395a33c377ac239620faa1831738a3302d490aa132e2dbfde35a7b35f8c1236"
+          "sha256": "6ca7ab6f27ef2ff5116ba229607b39b455d39ccb9850bae866b6a8eca7ea7812"
         },
         {
           "path": "README.md",
@@ -241,8 +241,8 @@
         },
         {
           "path": "shure.js",
-          "size": 23484,
-          "sha256": "9cdd6814c7e7b686a7903fafa96fd99ff12876856779d8614d81c0c10af7e928"
+          "size": 24285,
+          "sha256": "7d1303607f5be95e1e331a6439ea9f1bc3cdcb3413d84ee1bad03696e3faf388"
         }
       ]
     },

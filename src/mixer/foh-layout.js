@@ -44,7 +44,10 @@
   };
   // A plugin's card can ask for a bigger start (plugin.json "size")
   const PLUGIN_SIZE = { standard: [8, 30], tall: [8, 60], wide: [16, 34], large: [12, 82] };
-  const sizeOf = (id) => DEFAULT_SIZE[id] || PLUGIN_SIZE[document.querySelector(`[data-fh-card="${id}"]`)?.dataset.fhSize] || [8, 30];
+  // Companion's keys (8 × 4 by default) on a third of a portrait iPad's width
+  // (about 218 px) were about 20 px each, too small to tap: two thirds there
+  const COMPANION_NARROW = 1000;
+  const sizeOf = (id) => (id === 'companion' && innerWidth < COMPANION_NARROW ? [16, 40] : null) || DEFAULT_SIZE[id] || PLUGIN_SIZE[document.querySelector(`[data-fh-card="${id}"]`)?.dataset.fhSize] || [8, 30];
   const isPhone = () => innerWidth <= PHONE;
   // A card the page has turned off (Companion while it's off) takes no space
   // in a new layout; it's placed when it first appears.
@@ -563,8 +566,11 @@
     load(saved) {
       if (editing) return false; // never pull the layout out from under someone arranging it
       cancelGesture();
+      // Shown, not saved: it used to be written over this browser's own
+      // layout, which was gone for good even after that person was no
+      // longer scheduled. An arrangement made here from it is saved as usual.
       layout = normalize(saved);
-      apply(); save();
+      apply();
       return true;
     },
     setStatus(text) { status.textContent = text; },

@@ -88,6 +88,17 @@ let noDiscovery = false;        // tests: don't open the discovery socket
 const idFromCid = (cid) => (/^[0-9A-F]{8}-/i.test(cid || '') ? cid.slice(0, 8).toUpperCase() : null);
 const idFromMac = (mac) => { const h = String(mac || '').replace(/[^0-9a-f]/gi, ''); return h.length === 12 ? h.slice(4).toUpperCase() : null; };
 const ID = /^[0-9A-F]{8}$/;
+// Anything on the network can send an announcement, and every receiver ever
+// seen is saved to the settings: without a limit, made-up ones could grow
+// that (and the Settings list) without end. Far more than any church has.
+const MAX_MODEL = 32, MAX_KNOWN = 200, MAX_DISCOVERED = 200;
+// Makes room in a Map kept in the order things were added: the oldest go
+function makeRoom(map, max, keep) {
+  for (const key of map.keys()) {
+    if (map.size < max) return;
+    if (!keep || !keep(key)) map.delete(key);
+  }
+}
 
 // What's remembered changed: save it (shortly, so a burst of announcements
 // saves once; stop() saves straight away anything still waiting)
@@ -109,6 +120,7 @@ function remember(id, ip, model) {
   if (!ID.test(id || '') || !IP.test(ip || '')) return;
   const was = known.get(id);
   let changed = !was || was.ip !== ip || (model && was.model !== model);
+  if (!was) makeRoom(known, MAX_KNOWN, (k) => watched.has(known.get(k).ip)); // ones being watched stay
   known.set(id, { id, ip, model: model || (was && was.model) || null });
   // A mix chosen while only its address was known (added by address) now
   // follows its hardware id, so it survives the address changing
@@ -141,6 +153,7 @@ function parseAnnouncement(buf, fromIp) {
   const attr = (name) => { const m = text.match(new RegExp(`\\(${name}=([^),]*)\\)`)); return m ? m[1].trim() : null; };
   const model = attr('acn-fctn');
   if (!model || /^WWB/i.test(model)) return null; // Wireless Workbench announces itself too
+  if (model.length > MAX_MODEL) return null; // a real model name is a few letters (QLXD4, ULXD4Q, AD4D)
   const sdt = text.match(/esta\.sdt\/(\d+\.\d+\.\d+\.\d+):\d+/);
   const ip = sdt ? sdt[1] : fromIp;
   if (!IP.test(String(ip || ''))) return null;
@@ -183,6 +196,7 @@ function onAnnouncement(msg, fromIp) {
   const found = parseAnnouncement(msg, fromIp);
   if (!found) return;
   const seen = discovered.get(found.ip);
+  if (!seen) makeRoom(discovered, MAX_DISCOVERED, (ip) => watched.has(ip));
   discovered.set(found.ip, { model: found.model, cid: found.cid, id: found.id, lastSeen: Date.now() });
   const r = watched.get(found.ip);
   if (r && !r.model) { r.model = found.model; r.resizeChannels(); }

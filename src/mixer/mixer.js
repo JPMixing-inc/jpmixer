@@ -482,6 +482,14 @@ function closeEarScenesPicker() {
 
 let snapshotEditName   = null; // snapshot currently being edited, or null when closed
 let snapshotEditValues = {};   // ch (number) -> slider value, local only until Save
+// What the scene stores (hidden channels included) and the channels moved
+// here: Save sends the stored values with only the moved ones changed. It
+// used to send every row, so a channel the scene never had went in at -inf
+// (silencing it on every recall) and a hidden channel's value was dropped.
+// Save waits for the stored values: pressed before they came, it replaced
+// the scene with an empty one.
+let snapshotEditStored = null;
+let snapshotEditMoved  = new Set();
 
 function buildSnapshotEditRow(ch, initialVal) {
   const row = document.createElement('div');
@@ -515,11 +523,13 @@ function buildSnapshotEditRow(ch, initialVal) {
   // Deliberately no sendOSC() anywhere in here — this only ever updates the
   // local snapshotEditValues map. Nothing reaches the desk until Save, and
   // even Save only ever persists to the scenes store, never to the console.
+  if (initialVal === null) { slider.value = 0; setFaderVar(slider, 0); dbEl.textContent = 'Not set'; }
   slider.addEventListener('input', () => {
     const v = parseFloat(slider.value);
     setFaderVar(slider, v);
     dbEl.textContent = formatDb(v);
     snapshotEditValues[ch.channel] = v;
+    snapshotEditMoved.add(ch.channel);
   });
 
   wrap.append(slider, dbEl);
@@ -529,6 +539,7 @@ function buildSnapshotEditRow(ch, initialVal) {
     setFaderVar(slider, 0);
     dbEl.textContent = '-∞';
     snapshotEditValues[ch.channel] = 0;
+    snapshotEditMoved.add(ch.channel);
     slider.dispatchEvent(new Event('change', { bubbles: true }));
   }, false, '.snapshot-edit-list');
 
@@ -541,17 +552,24 @@ function renderSnapshotEditRows(values) {
   if (!list) return;
   list.innerHTML = '';
   snapshotEditValues = {};
+  snapshotEditMoved = new Set();
+  snapshotEditStored = { ...values };
   for (const ch of channelsFor(selectedAux)) {
     if (!ch.enabled) continue;
-    const v = values[String(ch.channel)] !== undefined ? values[String(ch.channel)] : 0;
-    snapshotEditValues[ch.channel] = v;
+    const stored = values[String(ch.channel)];
+    const v = Number.isFinite(stored) ? stored : null; // null: not in this scene
+    snapshotEditValues[ch.channel] = v ?? 0;
     list.appendChild(buildSnapshotEditRow(ch, v));
   }
+  document.getElementById('snapshotEditSaveBtn').disabled = false;
 }
 
 function openSnapshotEditor(snapshotName) {
   if (selectedAux === null) return;
   snapshotEditName = snapshotName;
+  snapshotEditStored = null;
+  snapshotEditMoved = new Set();
+  document.getElementById('snapshotEditSaveBtn').disabled = true; // until its values come
   document.getElementById('snapshotEditName').textContent = snapshotName;
 
   const list = document.getElementById('snapshotEditList');
@@ -569,6 +587,8 @@ function closeSnapshotEditor() {
   document.body.classList.remove('snapshotEditOpen');
   snapshotEditName   = null;
   snapshotEditValues = {};
+  snapshotEditStored = null;
+  snapshotEditMoved  = new Set();
 }
 
 // ── My Mixes — personal named presets, stored per-device, aux-agnostic ───
@@ -718,7 +738,10 @@ function savePresetPrompt() {
     else localStorage.removeItem('jpm_owner');
     const levels = {}, pans = {};
     volumeInputs.forEach((s, idx) => { if (s) levels[String(idx + 1)] = parseFloat(s.value); });
-    panInputs.forEach((s, idx) => { if (s) pans[String(idx + 1)] = parseFloat(s.value); });
+    // Pans only from a mix that has them: on a mono mix (or before a stereo
+    // mix's pans have come in) every pan slider sits at centre, and loading
+    // that on a stereo mix put every pan in the middle
+    if (selectedPan) panInputs.forEach((s, idx) => { if (s) pans[String(idx + 1)] = parseFloat(s.value); });
     localPresets[name] = { levels, pans };
     saveLocalPresets();
     renderPresetsList();
@@ -754,7 +777,12 @@ function loadPreset(name) {
   const preset = localPresets[name];
   if (!preset) return;
   pendingPresetLoad = name;
-  ws.send(JSON.stringify({ type: 'apply-preset', aux: selectedAux, name, levels: preset.levels || {}, pans: preset.pans || {} }));
+  // A mix saved before pans were only kept from a stereo mix has every pan
+  // at exactly centre when it was saved on a mono one: those aren't sent, so
+  // they don't put this mix's pans all in the middle
+  const pans = preset.pans || {};
+  const hasPans = Object.values(pans).some((v) => v !== 0.5);
+  ws.send(JSON.stringify({ type: 'apply-preset', aux: selectedAux, name, levels: preset.levels || {}, pans: hasPans ? pans : {} }));
   closeMixesPicker();
 }
 
@@ -1244,7 +1272,16 @@ function applyConfig(config) {
   eqQRange           = Array.isArray(config.auxEqQ) && config.auxEqQ[0] > 0 && config.auxEqQ[1] > config.auxEqQ[0] ? config.auxEqQ : [0.1, 10];
   earScenesShown     = config.earScenes !== false;
   document.body.classList.toggle('no-ear-scenes', !earScenesShown);
+  const snapshotWas  = currentSnapshot;
   currentSnapshot    = config.snapshot || '—';
+  // The snapshot changed while this phone was away (asleep, or a dropped
+  // socket): the lock and "changed" state are worked out again, as for a
+  // snapshot change while connected. Re-selecting the same mix below
+  // doesn't, so a phone kept "Unlocked" over a snapshot that has an Ear
+  // Scene, or "Changed Since Save" from the last one. And a scene removed
+  // meanwhile can't hold the faders locked.
+  if (currentSnapshot !== snapshotWas) { sceneDirty = false; sceneLocked = hasSavedScene(); }
+  else if (sceneLocked && !hasSavedScene()) sceneLocked = false;
   allMutes           = config.mutes    || {};
   allSolos           = config.solos    || {};
 
@@ -2375,9 +2412,10 @@ document.getElementById('snapshotEditCancelBtn').addEventListener('click', close
 document.getElementById('snapshotEditSaveBtn').addEventListener('click', () => {
   if (!snapshotEditName) { closeSnapshotEditor(); return; }
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const values = {};
-  for (const [ch, v] of Object.entries(snapshotEditValues)) values[ch] = v;
-  ws.send(JSON.stringify({ type: 'save-scene', aux: selectedAux, snapshot: snapshotEditName, values }));
+  if (!snapshotEditStored) return; // its values haven't come yet
+  const values = { ...snapshotEditStored };
+  for (const ch of snapshotEditMoved) values[String(ch)] = snapshotEditValues[ch];
+  if (Object.keys(values).length) ws.send(JSON.stringify({ type: 'save-scene', aux: selectedAux, snapshot: snapshotEditName, values }));
   closeSnapshotEditor();
 });
 

@@ -4,6 +4,12 @@
   const panel = $('performerIdentity'), menu = $('menuPerformerIdentity'), status = $('performerIdentityStatus'), select = $('performerIdentitySelect');
   const explicitAuxLink = new URLSearchParams(location.search).has('aux');
   let pendingAux = null, refreshing = false, busy = false;
+  // The assigned mix is picked once per page load, then only when the
+  // assignment changes: refresh() runs on every reconnect (an iPhone waking,
+  // a Wi-Fi blip), and it used to move a performer who'd picked another mix
+  // by hand back to the assigned one, so their next moves changed someone
+  // else's ears
+  let autoSelected = false;
   const apply = () => {
     if (pendingAux == null) return;
     if (bridge.selectAssigned(pendingAux)) pendingAux = null;
@@ -36,7 +42,7 @@
         const assignmentChanged = profile.aux !== person.aux;
         bridge.activate(person); showProfile(person); select.value = person.personId;
         status.textContent = 'Assigned to Aux ' + person.aux + '. Your saved mixes are backed up under your name.';
-        if ((autoSelect || assignmentChanged) && !explicitAuxLink) { pendingAux = person.aux; apply(); }
+        if (((autoSelect && !autoSelected) || assignmentChanged) && !explicitAuxLink) { autoSelected = true; pendingAux = person.aux; apply(); }
       } else {
         status.textContent = profile ? 'No single assignment for you in this service. Choose a mix manually or ask the engineer to check the mapping.' : 'Choose your name once to remember your assigned mix and person backup.';
         panel.open = !profile;

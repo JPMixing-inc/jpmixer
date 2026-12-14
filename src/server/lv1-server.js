@@ -272,11 +272,12 @@ function dropOutOfRange() {
 // Re-derives every channel's send on/off in this mix from mute/solo. LV1
 // reports each send's on/off, so (unlike WING) there's nothing to ask first.
 function applySilencing(aux) {
-  // Only channels LV1 has: a solo left on one past its count can't be released
-  const anySolo = Object.entries(soloState[aux] || {}).some(([ch, on]) => on && Number(ch) <= chCount());
+  // Only channels LV1 has: a solo left on one past its count can't be
+  // released. Nor one hidden from the mix's phones (shared-handlers.js silencer)
+  const off = shared.silencer(serverCfg, muteState, soloState, aux, chCount());
   for (let ch = 1; ch <= chCount(); ch++) {
     const key = levelKey(ch, aux);
-    const silenced = !!muteState[aux]?.[ch] || (anySolo && !soloState[aux]?.[ch]);
+    const silenced = off(ch);
     const entry = silencedSends.get(key);
     if (silenced && !entry) {
       const pending = pendingReleases.get(key);
@@ -1080,6 +1081,8 @@ function start(cfg) {
     ws.on('message', shared.guarded(logEvent, (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch (_) { return; }
+      msg = shared.tidyMessage(msg);
+      if (!msg) return;
 
       if (msg.type === 'pong') { ws._lastPong = Date.now(); return; }
       // The Console Controller's messages need its code (Settings → Pages)
@@ -1370,8 +1373,12 @@ function getAuxNames() {
 // Save & Apply for settings that don't need a reconnect. Everything reads
 // serverCfg when it runs, so swapping it in and re-sending the layout is enough.
 function applyConfigLive(cfg) {
+  const was = shared.silencingKeys(serverCfg, muteState, soloState);
   serverCfg = cfg;
   logEvent('config-live', `pushed to ${connections.length} clients`);
+  // A muted or soloed channel hidden from its mix (or shown again) changes
+  // what's silenced there: worked out again
+  for (const aux of shared.changedMixes(was, shared.silencingKeys(serverCfg, muteState, soloState))) { applySilencing(aux); applyMuteSolo(aux); }
   if (wss) broadcastToClients(buildConfig({ liveUpdate: true }));
 }
 function getChannelCount() { return inputCount || null; }

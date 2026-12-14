@@ -81,7 +81,7 @@ const localDay = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Whether a plan has something on today's date (this computer's time zone):
-// its date, or any of its times (a weekend plan dated Saturday also covers
+// its date, or any of its service times (a weekend plan dated Saturday also covers
 // Sunday). The times are only looked up for a plan within a week of today.
 async function planIsToday(pco, serviceTypeId, plan, creds, now) {
   if (!plan || !plan.date) return false;
@@ -93,7 +93,12 @@ async function planIsToday(pco, serviceTypeId, plan, creds, now) {
   if (localDay(date) === today) return true;
   if (Math.abs(date.getTime() - now.getTime()) > 7 * DAY_MS || !pco.listPlanTimes) return false;
   try {
-    const times = await pco.listPlanTimes(serviceTypeId, plan.id, creds);
+    const all = await pco.listPlanTimes(serviceTypeId, plan.id, creds);
+    // Service times only, as pco-client's serviceTimes: the second service's
+    // plan with a rehearsal today took over on rehearsal day, renaming the
+    // mixes to its team. Every time counts when none is marked a service.
+    const services = all.filter((pt) => pt.timeType === 'service');
+    const times = services.length ? services : all;
     return times.some((pt) => [pt.startsAt, pt.endsAt].some((t) => t && localDay(new Date(t)) === today));
   } catch (e) {
     if (temporary(e)) throw e; // no answer isn't "not today": see activeService

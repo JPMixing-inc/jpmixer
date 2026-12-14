@@ -27,6 +27,13 @@ t('saveScene/getScene round-trip normal data', () => {
   assert.deepEqual(scenes.getScene('Soundcheck', 1), { '1': 0.5, '2': 0.75 });
 });
 
+t('a save with no fader values is refused, not stored over a real scene', () => {
+  scenes.saveScene('Song 3', 2, { '1': 0.4 });
+  assert.equal(scenes.saveScene('Song 3', 2, {}), false);
+  assert.equal(scenes.saveScene('Song 3', 2, { '1': 'loud', '0': 0.5 }), false, 'none of them valid');
+  assert.deepEqual(scenes.getScene('Song 3', 2), { '1': 0.4 });
+});
+
 t('deleteScene removes it and cleans up an empty snapshot bucket', () => {
   scenes.saveScene('Temp Scene', 2, { '1': 0.2 });
   scenes.deleteScene('Temp Scene', 2);

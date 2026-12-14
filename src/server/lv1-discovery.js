@@ -51,10 +51,23 @@ function parseAnnouncement(args) {
   return { service: args[0], name: typeof args[3] === 'string' ? args[3] : '', port: args[4], addresses };
 }
 
+// Anything on the network can send one: names are kept short and the list
+// small (an LV1 announces a few services; a flood of made-up ones used to
+// grow it for as long as JPMixer ran)
+const MAX_ANNOUNCEMENTS = 64, MAX_TEXT = 128, MAX_ADDRESSES = 8;
 function noteAnnouncement(args, sender) {
   const a = parseAnnouncement(args);
-  if (!a || a.port < 1 || a.port > 65535) return;
-  announcements.set(`${sender}|${a.service}`, { ...a, sender, at: Date.now() });
+  if (!a || a.port < 1 || a.port > 65535 || a.service.length > MAX_TEXT) return;
+  a.name = a.name.slice(0, MAX_TEXT);
+  a.addresses = a.addresses.filter(x => x.length <= 45).slice(0, MAX_ADDRESSES);
+  const key = `${sender}|${a.service}`;
+  if (!announcements.has(key)) {
+    const now = Date.now();
+    for (const [k, old] of announcements) if (now - old.at >= FRESH_MS) announcements.delete(k);
+    while (announcements.size >= MAX_ANNOUNCEMENTS) announcements.delete(announcements.keys().next().value);
+  }
+  announcements.delete(key); // kept in the order last heard, so the oldest go first
+  announcements.set(key, { ...a, sender, at: Date.now() });
 }
 
 // Listening for announcements. Joins the group on every IPv4 network this

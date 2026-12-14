@@ -87,3 +87,12 @@ test('hears a real multicast announcement', async (t) => {
   if (!heard) { t.skip('this machine doesn\'t loop multicast back to itself'); return; }
   assert.equal(heard.port, mymon.address().port);
 });
+
+test('a flood of made-up announcements keeps the list small', () => {
+  const discovery = require('./lv1-discovery.js');
+  for (let i = 0; i < 500; i++) discovery._noteAnnouncement(['_svc' + i + '._tcp', 'x', 1, 'n'.repeat(1000), 4000, '10.0.0.1', 'en0', 1], '10.0.0.' + (i % 250));
+  assert.ok(discovery._announcements.size <= 64, `${discovery._announcements.size} kept`);
+  assert.ok([...discovery._announcements.values()].every((a) => a.name.length <= 128));
+  assert.equal(discovery._announcements.has('10.0.0.249|_svc499._tcp'), true, 'the newest is kept');
+  discovery._announcements.clear();
+});

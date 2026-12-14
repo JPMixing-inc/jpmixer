@@ -23,6 +23,12 @@ const assert = require('node:assert/strict');
 const WebSocket = require('ws');
 const P = require('./dlive-protocol.js');
 const server = require('./dlive-server.js');
+// Each scenario's stand-in console has its own show: the mixes one scenario's
+// show had aren't what the next one's settings were made for (see mix-remap.js;
+// the scenario for that starts the server itself)
+const storedConfig = require('./config');
+const startFresh = server.start;
+server.start = (cfg) => { storedConfig.save({ ...storedConfig.getAll(), dliveMixLayout: [], dliveParked: {} }); return startFresh(cfg); };
 
 function containsSubsequence(haystack, needle) {
   for (let i = 0; i <= haystack.length - needle.length; i++) {
@@ -132,7 +138,11 @@ async function main() {
 
   // ── Musician moves a fader — verify the exact dLive bytes hit the "console" ──
   received.length = 0;
-  musicianWs.send(JSON.stringify({ address: '/Input_Channels/3/Aux_Send/1/send_level', args: [-10] }));
+  // The other page gets just the address and level, not the phone's object
+  // (a "config" in it used to reach every page)
+  const relayed = new Promise((resolve) => devicesWs.on('message', (m) => { const j = JSON.parse(m); if (j.address === '/Input_Channels/3/Aux_Send/1/send_level') resolve(j); }));
+  musicianWs.send(JSON.stringify({ address: '/Input_Channels/3/Aux_Send/1/send_level', args: [-10], config: { aux: [], channels: [] } }));
+  assert.deepEqual(await relayed, { address: '/Input_Channels/3/Aux_Send/1/send_level', args: [-10] });
   await new Promise((r) => setTimeout(r, 150));
   const inputCoord = P.coordinate(0, 'input', 3);
   const auxCoord = P.coordinate(0, 'monoAux', 1);
@@ -582,6 +592,21 @@ async function main() {
     bytesR = [];
     phR.send(JSON.stringify({ type: 'set-mute', aux: 1, ch: 1, muted: false }));
     assert.ok(await waitFor(() => sentR(P.buildSendAssignSet(inR.midiCh, inR.ch, auxR, true))), 'the unmute switches it on');
+    // Muted, then hidden from the mix in Settings: let go; shown again, muted again
+    const cfgLive = { serverPort: 18211, deskIp: '127.0.0.1', channels: 4, auxes: 16, dliveBaseChannel: 0, dlivePan: false };
+    await new Promise((r) => setTimeout(r, 700));
+    phR.send(JSON.stringify({ type: 'set-mute', aux: 1, ch: 1, muted: true }));
+    assert.ok(await waitFor(() => sentR(P.buildSendAssignSet(inR.midiCh, inR.ch, auxR, false))), 'muted again');
+    bytesR = [];
+    server.applyConfigLive({ ...cfgLive, channelOverrides: { 1: { enabled: false } } });
+    assert.ok(await waitFor(() => sentR(P.buildSendAssignSet(inR.midiCh, inR.ch, auxR, true))), 'hidden from the mix: the send back on');
+    bytesR = [];
+    server.applyConfigLive(cfgLive);
+    assert.ok(await waitFor(() => sentR(P.buildSendAssignSet(inR.midiCh, inR.ch, auxR, false))), 'shown again: off again');
+    bytesR = [];
+    phR.send(JSON.stringify({ type: 'set-mute', aux: 1, ch: 1, muted: false }));
+    assert.ok(await waitFor(() => sentR(P.buildSendAssignSet(inR.midiCh, inR.ch, auxR, true))), 'and unmuted');
+    console.log('ok - a muted channel hidden from its mix is let go, and muted again when it\'s shown');
     await new Promise((r) => setTimeout(r, 700)); // past the echo window
     sockR.write(Buffer.from(P.buildSendAssignSet(inR.midiCh, inR.ch, auxR, false))); // the engineer, on the surface
     await new Promise((r) => setTimeout(r, 200));
@@ -1127,6 +1152,37 @@ async function main() {
     assert.deepEqual(found, { ok: true, baseChannel: 3 });
     mock10.close();
     console.log('ok - Find: the lowest MIDI channel that answers is the base channel');
+  }
+
+  // ── The console's mixes change: settings kept by mix number follow their mix ──
+  {
+    let shows = [[P.coordinate(0, 'monoAux', 1), 'IEM 1'], [P.coordinate(0, 'stereoAux', 1), 'BAND ST']];
+    const mockM = net.createServer((s) => {
+      const dec = new P.Decoder();
+      s.on('data', (d) => { for (const ev of dec.push([...d])) { if (ev.type !== 'sysex' || ev.bytes[8] !== 0x01) continue; const hit = shows.find(([c]) => c.midiCh === ev.bytes[7] && c.ch === ev.bytes[9]); if (hit) s.write(Buffer.from(P.buildNameSet(hit[0].midiCh, hit[0].ch, hit[1]))); } });
+    });
+    await new Promise((resolve) => mockM.listen(0, '127.0.0.1', resolve));
+    const origCCM = net.createConnection;
+    net.createConnection = (opts, cb) => origCCM.call(net, { ...opts, port: mockM.address().port }, cb);
+    const scenesStore = require('./scenes');
+    // Settings made for this show: mix 2 is stereo aux 1
+    storedConfig.save({ ...storedConfig.getAll(), dliveMixLayout: ['m1', 's1'], dliveParked: {}, auxOverrides: { 2: { label: 'Band mix', eqEnabled: true } }, pcoPositionMapping: { 'Vocal 1': 2 } });
+    scenesStore.replaceAll({ 12: { 2: { 1: 0.6 } } });
+    // The console's show now has a second mono aux: stereo aux 1 is mix 3
+    shows = [[P.coordinate(0, 'monoAux', 1), 'IEM 1'], [P.coordinate(0, 'monoAux', 2), 'IEM 2'], [P.coordinate(0, 'stereoAux', 1), 'BAND ST']];
+    startFresh({ ...storedConfig.getAll(), serverPort: 18299, deskIp: '127.0.0.1', channels: 4, auxes: 16, dliveBaseChannel: 0, dlivePan: false, dliveMuteBySendOff: false });
+    const deadlineM = Date.now() + 6000;
+    while (!(storedConfig.get('dliveMixLayout') || []).includes('m2') && Date.now() < deadlineM) await new Promise((r) => setTimeout(r, 100));
+    net.createConnection = origCCM;
+    assert.deepEqual(storedConfig.get('dliveMixLayout'), ['m1', 'm2', 's1']);
+    assert.deepEqual(storedConfig.get('auxOverrides'), { 3: { label: 'Band mix', eqEnabled: true } }, 'the stereo mix’s settings are on its new number');
+    assert.deepEqual(storedConfig.get('pcoPositionMapping'), { 'Vocal 1': 3 }, 'and the person mapped to it');
+    assert.deepEqual({ ...scenesStore.getScene('12', 3) }, { 1: 0.6 }, 'and its Ear Scene');
+    assert.equal(scenesStore.getScene('12', 2), null, 'nothing left on the old number');
+    await server.stop(); mockM.close();
+    storedConfig.save({ ...storedConfig.getAll(), dliveMixLayout: [], dliveParked: {}, auxOverrides: {}, pcoPositionMapping: {} });
+    scenesStore.replaceAll({});
+    console.log('ok - the console\'s mixes changed: a mix\'s settings, mapped person and Ear Scenes follow it to its new number');
   }
 
   console.log('\nAll dlive-server end-to-end checks passed');

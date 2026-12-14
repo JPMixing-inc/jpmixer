@@ -70,6 +70,19 @@ test('a main plan dated yesterday whose service time is today still comes first'
   assert.equal((await svc.activeService(pco, {}, base, WED)).service.which, 'main');
 });
 
+test('a rehearsal today doesn’t count as the service being today; only service times do', async () => {
+  // Sunday's plan has its rehearsal tonight: Wednesday's service still takes over
+  const sunRehearsal = { sun: [{ startsAt: at(0, 19), timeType: 'rehearsal' }, { startsAt: at(4, 9), timeType: 'service' }] };
+  let pco = fakePco({ sun: { id: 's1', date: at(4, 9) }, wed: { id: 'w1', date: at(0, 19) } }, sunRehearsal);
+  assert.equal((await svc.activeService(pco, {}, base, WED)).service.which, 'alt');
+  // The second service's rehearsal is today, its service in two days: the main one stays
+  pco = fakePco({ sun: { id: 's1', date: at(4, 9) }, wed: { id: 'w2', date: at(2, 19) } }, { wed: [{ startsAt: at(0, 18), timeType: 'rehearsal' }, { startsAt: at(2, 19), timeType: 'service' }] });
+  assert.equal((await svc.activeService(pco, {}, base, WED)).service.which, 'main');
+  // No time marked as a service: every time counts, as before
+  pco = fakePco({ sun: { id: 's1', date: at(4, 9) }, wed: { id: 'w2', date: at(2, 19) } }, { wed: [{ startsAt: at(0, 18) }] });
+  assert.equal((await svc.activeService(pco, {}, base, WED)).service.which, 'alt');
+});
+
 test('a second service whose plan Planning Center says is gone leaves the main one running', async () => {
   const pco = fakePco({ sun: { id: 's1', date: at(4, 9) }, wed: Object.assign(new Error('Not found'), { status: 404 }) });
   const { service, plan } = await svc.activeService(pco, {}, base, WED);

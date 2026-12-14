@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('jpm', {
   customPagesCall:        (name, body) => ipcRenderer.invoke('custom-pages-call', name, body),
   qrSvg:                  (text) => ipcRenderer.invoke('qr-svg', text),
   onPluginsChanged:       (cb) => ipcRenderer.on('plugins-changed', () => cb()),
+  onMixesRenumbered:      (cb) => ipcRenderer.on('mixes-renumbered', () => cb()),
   pluginsUpdates:         ()   => ipcRenderer.invoke('plugins-updates'),
   onPluginsUpdates:       (cb) => ipcRenderer.on('plugins-updates', () => cb()),
   onPluginsShow:          (cb) => ipcRenderer.on('plugins-show', () => cb()),

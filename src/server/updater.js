@@ -154,12 +154,37 @@ function run(cmd, args) {
 
 async function readBundleInfo(appPath) {
   const plist = path.join(appPath, 'Contents', 'Info.plist');
-  const [id, version] = await Promise.all([
+  const [id, version, minSystem] = await Promise.all([
     run('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIdentifier', plist]),
     run('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plist]),
+    run('/usr/libexec/PlistBuddy', ['-c', 'Print :LSMinimumSystemVersion', plist]).catch(() => null),
   ]);
-  return { id, version };
+  return { id, version, minSystem: minSystem || null };
 }
+
+// ── Older Macs ──
+// A newer JPMixer can need a newer macOS (a newer Electron). One that won't
+// open on this Mac is never installed over the one that works: the release
+// notes can say so ("Requires macOS 13 or newer"), and the downloaded app's
+// own minimum is checked before anything is replaced.
+// True when version `have` is at least `need` ("12.7.4" vs "13")
+function versionAtLeast(have, need) {
+  const a = String(have || '').split('.').map((n) => parseInt(n, 10) || 0), b = String(need || '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length, 1); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  return true;
+}
+// The macOS a release says it needs, from its notes, or null
+function neededMacOS(body) {
+  const m = /requires\s+macOS\s+(\d{2}(?:\.\d+)?)/i.exec(String(body || ''));
+  return m ? m[1] : null;
+}
+// This Mac's macOS version: Electron's, or worked out from Darwin's (Darwin 20 is macOS 11)
+function macOSVersion(osRelease = os.release()) {
+  if (typeof process.getSystemVersion === 'function') { try { const v = process.getSystemVersion(); if (v) return v; } catch (_) {} }
+  const darwin = parseInt(String(osRelease), 10);
+  return darwin >= 20 ? String(darwin - 9) : darwin >= 4 ? `10.${darwin - 4}` : null;
+}
+const needsNewerMac = (version, need, have) => Object.assign(new Error(`JPMixer ${version} needs macOS ${need} or newer, and this Mac has macOS ${have}. JPMixer stays on the version it has, which keeps working.`), { code: 'NEEDS_NEWER_MAC' });
 
 // The .app bundle this process runs from, or null when it isn't one that
 // can be replaced in place (a dev run, the mounted DMG, App Translocation,
@@ -190,7 +215,7 @@ function macSigningTeam(appPath) {
 // Mounts the DMG read-only, checks the app inside and copies it out. Always
 // detaches, whatever happens. With `requireTeam` (this JPMixer is signed), the
 // new app must be signed by that same developer, with an intact signature.
-async function stageMacApp(dmgPath, workDir, expectedVersion, { requireTeam = null } = {}) {
+async function stageMacApp(dmgPath, workDir, expectedVersion, { requireTeam = null, systemVersion = null } = {}) {
   const mount = path.join(workDir, 'mnt');
   fs.mkdirSync(mount, { recursive: true });
   await run('/usr/bin/hdiutil', ['attach', dmgPath, '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mount]);
@@ -200,6 +225,7 @@ async function stageMacApp(dmgPath, workDir, expectedVersion, { requireTeam = nu
     const info = await readBundleInfo(path.join(mount, name));
     if (info.id !== BUNDLE_ID) throw new Error('The download contained a different app, so it wasn’t installed.');
     if (info.version !== expectedVersion) throw new Error(`The download is version ${info.version}, not ${expectedVersion}.`);
+    if (systemVersion && info.minSystem && !versionAtLeast(systemVersion, info.minSystem)) throw needsNewerMac(expectedVersion, info.minSystem, systemVersion);
     const staged = path.join(workDir, 'staged', 'JPMixer.app');
     fs.mkdirSync(path.dirname(staged), { recursive: true });
     await run('/usr/bin/ditto', [path.join(mount, name), staged]);
@@ -251,7 +277,28 @@ function makeWorkDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'jpmixer-update-'));
 }
 
+// Each update downloads into a folder of its own. On Windows nothing removed
+// it after the installer started (about 100 MB each time): any left from
+// earlier than an hour ago (not one an update is still using) goes at start.
+const LEFTOVER_AGE_MS = 60 * 60 * 1000;
+function removeOldWorkDirs(now = Date.now(), dir = os.tmpdir()) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_) { return 0; }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^jpmixer-update-[\w]{6}$/.test(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isDirectory() || now - st.mtimeMs < LEFTOVER_AGE_MS) continue;
+      fs.rmSync(full, { recursive: true, force: true });
+      removed++;
+    } catch (_) { /* in use, or gone: left */ }
+  }
+  return removed;
+}
+
 module.exports = {
   BUNDLE_ID, isLoopbackUrl, hostAllowed, getJson, pickAsset, expectedSha256, download, releaseSummary,
-  readBundleInfo, parseSigningTeam, macSigningTeam, currentMacBundle, stageMacApp, launchMacSwap, launchWindowsInstaller, makeWorkDir, MAC_SWAP_SCRIPT,
+  readBundleInfo, versionAtLeast, neededMacOS, macOSVersion, needsNewerMac, parseSigningTeam, macSigningTeam, currentMacBundle, stageMacApp, launchMacSwap, launchWindowsInstaller, makeWorkDir, removeOldWorkDirs, MAC_SWAP_SCRIPT,
 };

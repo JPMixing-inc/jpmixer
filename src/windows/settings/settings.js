@@ -1281,6 +1281,7 @@ function showPluginRowStatus(row, p) {
   row.querySelector('.companion-status span:last-child').textContent = text;
 }
 // Each plugin's own tab, under Plugins
+let customPagesEditor = null; // see renderPluginTabs
 function renderPluginTabs() {
   const activeTab = document.querySelector('.tab.active');
   const wasPlugin = activeTab && activeTab.dataset.pluginTab;
@@ -1325,8 +1326,11 @@ function renderPluginTabs() {
     panel.dataset.pluginPanel = p.id;
     panel.append(pluginCard(p, unsaved[p.id]));
     // Custom Pages are set up right here, under its card (custom-pages.js)
-    const editor = p.id === 'custom-pages' && p.official && window.renderCustomPagesEditor ? window.renderCustomPagesEditor() : null;
-    if (editor) panel.append(editor);
+    // The same editor each time the tabs are drawn again (Save & Apply), so
+    // pages being edited and not saved yet are kept
+    const editor = p.id === 'custom-pages' && p.official && window.renderCustomPagesEditor
+      ? (customPagesEditor ||= window.renderCustomPagesEditor()) : null;
+    if (editor) panel.append(editor); // refreshed when its tab is opened
     after.after(panel);
     after = panel;
     tab.addEventListener('click', () => {
@@ -1655,6 +1659,12 @@ $('pluginImportFolderBtn').addEventListener('click', async () => afterInstall(aw
 }
 $('pluginSubmitBtn').addEventListener('click', () => window.jpm.pluginsOpenSubmit());
 window.jpm.onPluginsChanged(() => { loadPlugins(); loadCatalog(false); });
+// dLive's mixes changed and their settings moved (mix-remap.js): Save will
+// load the new numbers first; say so now
+window.jpm.onMixesRenumbered?.(() => {
+  const status = $('saveBtn');
+  if (!status.disabled) { status.textContent = 'Mixes changed — Save reloads'; setTimeout(() => { if (!status.disabled) status.textContent = 'Save & Apply'; }, 6000); }
+});
 // A .jpmplugin opened from Finder or Explorer: what happened
 window.jpm.onPluginsResult?.((result) => afterInstall(result));
 window.jpm.onPluginsShow(() => document.querySelector('.tab[data-tab="plugins"]').click());
@@ -2895,6 +2905,7 @@ function applyConfig(cfg) {
     ? cfg.auxOverrides : {};
   // What these looked like when Settings loaded them — see mergeExternalLabels()
   loadedOverrides = JSON.parse(JSON.stringify({ channel: channelOverrides, aux: auxOverrides }));
+  loadedMixLayout = JSON.stringify(cfg.dliveMixLayout || []);
 
   initChannelOrder();
   renderGroups();
@@ -2907,6 +2918,7 @@ function applyConfig(cfg) {
 // saving it wholesale reverted them (and pushed the old names to every
 // phone). Keep a fresher saved name unless it was also edited here.
 let loadedOverrides = { channel: {}, aux: {} };
+let loadedMixLayout = '[]'; // dLive's mixes when this window loaded (see the Save button)
 function mergeExternalLabels(mine, base, fresh) {
   const out = { ...mine };
   for (const [n, freshOv] of Object.entries(fresh || {})) {
@@ -3663,6 +3675,9 @@ $('resetLayoutBtn').addEventListener('click', async () => {
   channelGroups    = [];
   channelOverrides = {};
   loadedOverrides.channel = {};
+  // The order goes back to channel number too: the old one stayed here, and
+  // the next Save & Apply wrote it back onto every channel
+  initChannelOrder();
   renderGroups();
   renderChannels();
   status.className   = 'backup-status ok';
@@ -3679,6 +3694,19 @@ $('saveBtn').addEventListener('click', async () => {
   $('saveBtn').disabled    = true;
   const out = collectConfig();
   const fresh = await window.jpm.getConfig();
+  // dLive: the console's mixes changed since this window loaded, and the mix
+  // settings moved to the mixes' new numbers (mix-remap.js). This window still
+  // has the old numbers: saving them would put each setting back on the wrong
+  // mix. Loaded again instead, for the change to be made again.
+  if (JSON.stringify(fresh.dliveMixLayout || []) !== loadedMixLayout) {
+    applyConfig(fresh);
+    $('saveBtn').textContent = 'Save & Apply';
+    $('saveBtn').disabled    = false;
+    alert('The console’s mixes changed while Settings was open, so JPMixer moved each mix’s settings to its new number. Settings has been loaded again with them. Make your change again, then Save.');
+    return;
+  }
+  out.dliveMixLayout = fresh.dliveMixLayout || [];
+  out.dliveParked = fresh.dliveParked || {};
   out.channelOverrides = mergeExternalLabels(out.channelOverrides, loadedOverrides.channel, fresh.channelOverrides);
   out.auxOverrides     = mergeExternalLabels(out.auxOverrides, loadedOverrides.aux, fresh.auxOverrides);
   // Receivers JPMixer has seen since this window opened are kept (shure-wireless.js saves them), minus any forgotten here
@@ -3716,6 +3744,9 @@ $('saveBtn').addEventListener('click', async () => {
     }
     if (!catalogLoaded && $('tab-plugins').classList.contains('active')) loadCatalog(true);
   }
+  // The SPL card's readings: from now on, what FOH Home's Options picks
+  // stands again (a later save wrote this window's choice back over it)
+  for (const id of ['smaartMetric', 'smaartLiveMetric']) delete $(id).dataset.touched;
   // This is now the baseline for the next save. Turning performer names off
   // takes them off the mixes on save, so pick up the names they have now.
   channelOverrides = out.channelOverrides;

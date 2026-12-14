@@ -408,8 +408,19 @@
     channel = null;
   }
 
+  // The page's socket connected again (an iPad waking, or after the code):
+  // the server only streams a channel's changes to a page that asked for it,
+  // so the open panel asks again. Its values are replaced by the console's,
+  // except one still being moved here; the old ones were from before the drop.
+  function reopen() {
+    if (channel === null) return;
+    values = Object.fromEntries([...held].filter(([p, until]) => until > Date.now() && Object.hasOwn(values, p)).map(([p]) => [p, values[p]]));
+    window.consoleSend?.({ type: 'request-channel-detail', ch: channel, section });
+  }
+
   window.channelPanel = {
     open,
+    reopen,
     isOpenFor: (ch) => channel === ch,
     onDetail(json) {
       if (json.ch !== channel) return;

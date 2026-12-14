@@ -393,6 +393,15 @@ let currentSnapshot     = -1;
 // The next Current_Snapshot answer is the console-back check: the same
 // snapshot as before means nothing happened, so its Ear Scenes aren't recalled
 let snapshotCheckOnly = false;
+// A DiGiCo iPad on the relay asking which snapshot is current, or for the
+// snapshot names: the console answers JPMixer (the relay sends from its
+// port), and those answers used to recall the current snapshot's Ear Scenes
+// again, putting back every performer's moves since. An iPad's question
+// marks the next Current_Snapshot answer as check-only, and an Ear Scene is
+// recalled only from the name JPMixer itself asked for.
+const SNAPSHOT_ASK_MS = 2000;
+let ipadAskedSnapshotAt = 0;
+let awaitingSnapshotNameAt = 0;
 
 // Debounce timer for session-change reloads
 let sessionReloadTimer  = null;
@@ -438,8 +447,8 @@ function applyMuteSolo(aux, { paced = false } = {}) {
 
   for (let ch = 1; ch <= chCount; ch++) {
     const key = `/Input_Channels/${ch}/Aux_Send/${aux}/send_level`;
-    const muted    = !!(muteState[aux]?.[ch]);
-    const soloed   = !!(soloState[aux]?.[ch]);
+    const muted    = muteOn(aux, ch);
+    const soloed   = soloOn(aux, ch);
     const silenced = muted || (anySolo && !soloed);
     // Not read from the desk yet (just after starting, or a mix nobody has
     // open): ask for it, and processDeskSendLevel() silences it when the
@@ -527,6 +536,17 @@ function setSolo(auxRaw, chRaw, soloed) {
 // made before it reported its count can't be released) and that the mix's
 // phones still show (a channel hidden since can't be un-soloed from them).
 // Otherwise that solo would hold every other send in the mix at -inf.
+// A channel hidden from a mix's phones has no mute or solo there: nobody can
+// see it to take them off. A mute kept on a hidden channel held its send at
+// -inf, and the engineer raising it on the desk was put back to -inf too.
+// Shown again, its mute or solo comes back with it.
+function muteOn(aux, ch) { return !!muteState[aux]?.[ch] && shared.channelOnMix(serverCfg, aux, Number(ch)); }
+function soloOn(aux, ch) { return !!soloState[aux]?.[ch] && shared.channelOnMix(serverCfg, aux, Number(ch)); }
+// What silences each mix: its active solo and the mutes its phones can see
+function silencingOf(aux) {
+  const mutes = Object.keys(muteState[aux] || {}).filter((ch) => muteOn(aux, ch)).sort().join(',');
+  return `${soloActive(aux)}|${mutes}`;
+}
 function soloActive(aux) {
   const chMax = liveChannelCount();
   return Object.entries(soloState[aux] || {}).some(([ch, on]) => on && Number(ch) <= chMax && shared.channelOnMix(serverCfg, aux, Number(ch)));
@@ -570,8 +590,7 @@ function processDeskSendLevel(msg) {
   const match = msg.address.match(/^\/Input_Channels\/(\d+)\/Aux_Send\/(\d+)\/send_level$/);
   if (!match) return msg;
   const [, ch, aux] = match;
-  const silenced = muteState[aux]?.[ch]
-    || (soloActive(aux) && !soloState[aux]?.[ch]);
+  const silenced = muteOn(aux, ch) || (soloActive(aux) && !soloOn(aux, ch));
   if (!silenced) return msg;
   if (!premuteState[aux]) premuteState[aux] = {};
   const db = msg.args[0];
@@ -614,8 +633,8 @@ function pushSceneValuesToDesk(auxStr, values) {
     if (!shared.channelOnMix(serverCfg, aux, ch)) continue; // hidden from this mix's phones
     const address = `/Input_Channels/${ch}/Aux_Send/${aux}/send_level`;
     const db = sliderToDb(sliderVal);
-    const muted    = !!(muteState[aux]?.[ch]);
-    const soloed   = !!(soloState[aux]?.[ch]);
+    const muted    = muteOn(aux, ch);
+    const soloed   = soloOn(aux, ch);
     const silenced = muted || (anySolo && !soloed);
 
     // Always update cache to the real recalled value
@@ -1187,8 +1206,9 @@ function processSnapshotMsg(oscMsg) {
   // settles. The metadata reload requests the current snapshot again.
   if (sessionReloadTimer) return;
   if (oscMsg.address === '/Snapshots/Current_Snapshot') {
-    const checkOnly = snapshotCheckOnly;
+    const checkOnly = snapshotCheckOnly || Date.now() - ipadAskedSnapshotAt < SNAPSHOT_ASK_MS;
     snapshotCheckOnly = false;
+    ipadAskedSnapshotAt = 0;
     if (checkOnly && oscMsg.args[0] === currentSnapshot) return;
     cancelSceneRecall();
     if (oscMsg.args[0] !== currentSnapshot) dropQueuedSceneWrites();
@@ -1198,6 +1218,7 @@ function processSnapshotMsg(oscMsg) {
       broadcastToClients({ address: '/SnapshotName', args: [currentSnapshotName] });
       return;
     }
+    awaitingSnapshotNameAt = Date.now();
     sendToDesk('/Snapshots/names/?', []);
     return;
   }
@@ -1212,6 +1233,10 @@ function processSnapshotMsg(oscMsg) {
   if (oscMsg.address === '/Snapshots/name' && oscMsg.args[0] === currentSnapshot) {
     currentSnapshotName = oscMsg.args[oscMsg.args.length - 1];
     broadcastToClients({ address: '/SnapshotName', args: [currentSnapshotName] });
+    // Only the answer to JPMixer's own question recalls (see SNAPSHOT_ASK_MS)
+    const asked = awaitingSnapshotNameAt && Date.now() - awaitingSnapshotNameAt < 5000;
+    awaitingSnapshotNameAt = 0;
+    if (!asked) return;
     cancelSceneRecall();
     const snapshot = currentSnapshot, name = currentSnapshotName;
     sceneRecallTimer = setTimeout(() => {
@@ -1265,7 +1290,8 @@ function startWebSocketServer() {
 
     ws.on('message', (raw) => {
       try {
-        const msg = JSON.parse(raw);
+        const msg = shared.tidyMessage(JSON.parse(raw));
+        if (!msg) return;
 
         if (msg.type === 'pong') { ws._lastPong = Date.now(); return; }
         // The Console Controller's messages need its code (Settings → Pages)
@@ -1600,7 +1626,7 @@ function startWebSocketServer() {
         if (msg.type === 'set-mute') { setMute(msg.aux, msg.ch, msg.muted); return; }
         if (msg.type === 'set-solo') { setSolo(msg.aux, msg.ch, msg.soloed); return; }
 
-        const oscMsg = msg;
+        let oscMsg = msg;
         if (!oscMsg.address) return;
 
         // Allowlist of OSC addresses browser clients are permitted to send/query.
@@ -1667,7 +1693,10 @@ function startWebSocketServer() {
         if (!Array.isArray(oscMsg.args) || oscMsg.args.length !== 1 || !Number.isFinite(oscMsg.args[0])) return;
         // And within the desk's range, as the other backends enforce: a
         // crafted +1000 dB send or a pan of 5 used to go out as sent
-        oscMsg.args = [clampBrowserValue(oscMsg.address, oscMsg.args[0])];
+        // Only the address and the value from here on: the phone's own object
+        // was cached and passed to every other page as it came, so a field
+        // added to it (a "config", a "type") reached them all
+        oscMsg = { address: oscMsg.address, args: [clampBrowserValue(oscMsg.address, oscMsg.args[0])] };
 
         // Grab the pre-update value so we can tell the Devices view whether
         // this move raised or lowered the level/pan, before it's overwritten.
@@ -1703,9 +1732,9 @@ function startWebSocketServer() {
         const msMatch = oscMsg.address.match(/^\/Input_Channels\/(\d+)\/Aux_Send\/(\d+)\/send_level$/);
         if (msMatch) {
           const ch = parseInt(msMatch[1]), aux = parseInt(msMatch[2]);
-          const muted   = !!(muteState[aux]?.[ch]);
+          const muted   = muteOn(aux, ch);
           const anySolo = soloActive(aux);
-          const soloed  = !!(soloState[aux]?.[ch]);
+          const soloed  = soloOn(aux, ch);
           const silenced = muted || (anySolo && !soloed);
           if (silenced) {
             // User moved fader while muted — update saved level so unmute restores to new position
@@ -1834,6 +1863,8 @@ function start(cfg) {
   metadataFetchTimer = null;
   currentSnapshot = -1;
   currentSnapshotName = '';
+  ipadAskedSnapshotAt = 0;
+  awaitingSnapshotNameAt = 0;
   serverCfg = cfg;
   loaded    = false;
   cache.clear();
@@ -1958,13 +1989,14 @@ function start(cfg) {
     if (fromIpad) {
       fromIpad.lastHeardAt = Date.now();
       fromIpad.messages++;
+      if (oscMsg.address === '/Snapshots/Current_Snapshot/?') ipadAskedSnapshotAt = Date.now();
       maybeCacheResponse(oscMsg);
       const iPadMsMatch = oscMsg.address.match(/^\/Input_Channels\/(\d+)\/Aux_Send\/(\d+)\/send_level$/);
       if (iPadMsMatch) {
         const ch = parseInt(iPadMsMatch[1]), aux = parseInt(iPadMsMatch[2]);
-        const muted    = !!(muteState[aux]?.[ch]);
+        const muted    = muteOn(aux, ch);
         const anySolo  = soloActive(aux);
-        const soloed   = !!(soloState[aux]?.[ch]);
+        const soloed   = soloOn(aux, ch);
         const silenced = muted || (anySolo && !soloed);
         if (silenced) {
           if (!premuteState[aux]) premuteState[aux] = {};
@@ -1998,6 +2030,8 @@ function start(cfg) {
       currentSnapshot = -1;
       currentSnapshotName = '';
       snapshotCheckOnly = false;
+      ipadAskedSnapshotAt = 0;
+      awaitingSnapshotNameAt = 0;
       logEvent('session-change', 'debouncing 500ms');
       clearTimeout(sessionReloadTimer);
       sessionReloadTimer = setTimeout(() => {
@@ -2278,15 +2312,15 @@ function setServerErrorCallback(cb) { onServerError = cb; }
 // to every connected page. Mixer pages refill their faders from the server
 // cache on a liveUpdate config, so this sends nothing to the desk.
 function applyConfigLive(cfg) {
-  const soloWas = {};
-  for (const aux of Object.keys(soloState)) soloWas[aux] = soloActive(aux);
+  const was = {};
+  for (const aux of new Set([...Object.keys(soloState), ...Object.keys(muteState)])) was[aux] = silencingOf(aux);
   serverCfg = cfg;
   registerIpads(cfg);
   logEvent('config-live', `pushed to ${connections.length} clients`);
   if (wss) broadcastToClients(buildConfig({ liveUpdate: true }));
-  // A soloed channel hidden from its mix (or shown again) changes whether that
-  // solo holds the rest of the mix silent: worked out again, paced
-  for (const aux of Object.keys(soloWas)) if (soloActive(aux) !== soloWas[aux]) applyMuteSolo(aux, { paced: true });
+  // A muted or soloed channel hidden from its mix (or shown again) changes
+  // what's silenced there: worked out again, paced
+  for (const aux of Object.keys(was)) if (silencingOf(aux) !== was[aux]) applyMuteSolo(aux, { paced: true });
 }
 
 // After Settings merges device groups — see shared-handlers.js

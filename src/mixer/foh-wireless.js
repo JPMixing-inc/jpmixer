@@ -71,7 +71,14 @@
       render(await res.json());
     } catch (_) { /* JPMixer restarting; try again next time */ }
   }
+  // Not while the page is hidden (a screen asleep, another tab): it asked
+  // every few seconds all night. Asked again as soon as it's shown.
+  let timer = null;
+  function schedule() {
+    clearInterval(timer); timer = null;
+    if (!document.hidden) timer = setInterval(refresh, REFRESH_MS);
+  }
   refresh();
-  setInterval(refresh, REFRESH_MS);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  schedule();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); schedule(); });
 })();

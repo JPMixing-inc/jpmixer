@@ -79,7 +79,9 @@ function saveScene(snapshot, aux, values) {
   if (!/^[1-9]\d{0,2}$/.test(auxKey) || Number(auxKey) > MAX_AUX) return false;
   if (!_scenes[snapshot] && Object.keys(_scenes).length >= MAX_SNAPSHOTS) return false;
   values = cleanValues(values);
-  if (!values) return false;
+  // No fader values (or none valid): refused, not stored over a real scene.
+  // A phone that saved before the scene's values came used to empty it.
+  if (!values || !Object.keys(values).length) return false;
   if (!_scenes[snapshot]) _scenes[snapshot] = Object.create(null);
   // The bucket is null-prototype too (see _scenes above): the aux key is a
   // plain number now, but a normal {} is one unchecked path from "__proto__"

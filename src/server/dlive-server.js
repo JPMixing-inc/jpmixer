@@ -88,6 +88,7 @@ const P         = require('./dlive-protocol');
 const { DliveClient } = require('./dlive-client');
 const { createPacedWriter } = require('./paced-writer');
 const config    = require('./config');
+const mixRemap  = require('./mix-remap');
 const { mountGreenRoom } = require('./greenroom');
 const { mountBranding } = require('./branding');
 const { mountPerformerAssignments } = require('./performer-assignments');
@@ -1364,9 +1365,10 @@ function buildConfig() {
 // ── Mute / Solo — same algorithm as osc-server.js's applyMuteSolo, using
 // dLive send-level writes in place of sendToDesk() ──────────────────────
 
+// A channel hidden from the mix's phones has no mute or solo there (see
+// shared-handlers.js silencer)
 function isSilenced(aux, ch) {
-  return !!muteState[aux]?.[ch]
-    || (Object.values(soloState[aux] || {}).some(Boolean) && !soloState[aux]?.[ch]);
+  return shared.silencer(serverCfg, muteState, soloState, aux)(ch);
 }
 
 // ── Mute and solo in a musician's mix ──────────────────────────────────
@@ -1381,7 +1383,7 @@ function isSilenced(aux, ch) {
 const muteBySendOff = () => serverCfg.dliveMuteBySendOff !== false;
 function applyMuteSolo(baseN, aux) {
   if (muteBySendOff()) { applyMuteSoloBySendOff(baseN, aux); return; }
-  const anySolo = Object.values(soloState[aux] || {}).some(v => v);
+  const off = shared.silencer(serverCfg, muteState, soloState, aux);
   if (!premuteState[aux]) premuteState[aux] = {};
   const restoredLevels = {};
   const snd = auxCoord(baseN, aux);
@@ -1391,9 +1393,7 @@ function applyMuteSolo(baseN, aux) {
 
   for (const ch of mixChannels()) {
     const key = levelKey(ch, aux);
-    const muted = !!(muteState[aux]?.[ch]);
-    const soloed = !!(soloState[aux]?.[ch]);
-    const silenced = muted || (anySolo && !soloed);
+    const silenced = off(ch);
     const inputCoord = sourceCoord(baseN, ch);
     if (!inputCoord) continue;
     if (!levelCache.has(key)) {
@@ -1589,7 +1589,7 @@ function pushSceneValuesToDesk(baseN, auxStr, values) {
   const levels = {};
   const aux = parseInt(auxStr, 10);
   if (!Number.isInteger(aux) || aux < 1) return {}; // a phone's message: not a mix number
-  const anySolo = Object.values(soloState[aux] || {}).some(v => v);
+  const off = shared.silencer(serverCfg, muteState, soloState, aux);
   if (!premuteState[aux]) premuteState[aux] = {};
   const snd = auxCoord(baseN, aux);
   // aux here can come straight from client messages (recall-scene, apply-preset)
@@ -1607,9 +1607,7 @@ function pushSceneValuesToDesk(baseN, auxStr, values) {
     if (!Number.isFinite(sliderVal) || sliderVal < 0 || sliderVal > 1) continue;
     if (!shared.channelOnMix(serverCfg, aux, ch)) continue; // hidden from this mix's phones
     const db = sliderToDb(sliderVal);
-    const muted = !!(muteState[aux]?.[ch]);
-    const soloed = !!(soloState[aux]?.[ch]);
-    const silenced = muted || (anySolo && !soloed);
+    const silenced = off(ch);
 
     levels[chStr] = sliderVal;
 
@@ -1673,6 +1671,40 @@ function startMixProbe(baseN, again = false) {
     mixProbeFinishTimer = setTimeout(() => { mixProbeFinishTimer = null; if (mixProbe === probe) finishMixProbe(baseN); }, 600);
   }, 20);
 }
+// Settings kept by mix number (a mix's name and own channels, Ear Scenes,
+// Planning Center positions, wireless mics) follow their mix to its new
+// number when the console's mixes change, here or while JPMixer was off.
+// See mix-remap.js. Settings and Ear Scenes are written together or not at all.
+let onMixesRenumbered = null;
+function followMixes(map) {
+  const now = mixRemap.identities(map);
+  const saved = config.get('dliveMixLayout');
+  if (!now.length || mixRemap.sameLayout(saved, now)) return;
+  const all = config.getAll();
+  if (!Array.isArray(saved) || !saved.length) { // the first time: only noted
+    if (config.save({ ...all, dliveMixLayout: now })) serverCfg = { ...serverCfg, dliveMixLayout: now };
+    return;
+  }
+  const result = mixRemap.remap(all, scenes.getAll(), saved, now);
+  if (!result.moved.length && !result.parked.length && !result.restored.length) {
+    if (config.save({ ...all, dliveMixLayout: now })) serverCfg = { ...serverCfg, dliveMixLayout: now };
+    return;
+  }
+  const scenesBefore = JSON.parse(JSON.stringify(scenes.getAll()));
+  if (!scenes.replaceAll(result.scenes)) { logEvent('mix-layout', 'the console’s mixes changed, but the Ear Scenes couldn’t be saved: settings stay on the old mix numbers'); return; }
+  if (!config.save({ ...all, ...result.cfg })) {
+    scenes.replaceAll(scenesBefore);
+    logEvent('mix-layout', 'the console’s mixes changed, but the settings couldn’t be saved: they stay on the old mix numbers');
+    return;
+  }
+  // This backend's own copy follows too (the same settings, as started)
+  serverCfg = { ...serverCfg, ...mixRemap.remap(serverCfg, {}, saved, now).cfg };
+  const list = (pairs) => pairs.map(([a, b]) => `${a}→${b}`).join(', ');
+  logEvent('mix-layout', `settings follow their mixes: ${result.moved.length ? 'moved ' + list(result.moved) : 'none moved'}${result.parked.length ? '; set aside for ' + result.parked.join(', ') + ' (no longer on the console)' : ''}${result.restored.length ? '; put back ' + result.restored.map(([id, aux]) => `${id} on mix ${aux}`).join(', ') : ''}`);
+  if (onMixesRenumbered) { try { onMixesRenumbered(result); } catch (_) {} }
+}
+function setMixesRenumberedCallback(cb) { onMixesRenumbered = typeof cb === 'function' ? cb : null; }
+
 // The mix layout's answers are in: build the mix list, then names and
 // colours for it, and give pages the new layout
 function finishMixProbe(baseN) {
@@ -1709,6 +1741,7 @@ function finishMixProbe(baseN) {
     }
     const unchanged = same(mixMap, next);
     mixMap = next;
+    followMixes(next);
     // Where the auxes are in the console's list of mixes (a stereo mix takes
     // two places): the groups, the mono auxes, the FX sends, then the stereo
     // auxes. Measured on a MixRack whose show has 4 stereo groups, 2 mono
@@ -1832,6 +1865,8 @@ function start(cfg) {
     ws.on('message', shared.guarded(logEvent, (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch (_) { return; }
+      msg = shared.tidyMessage(msg);
+      if (!msg) return;
 
       if (msg.type === 'pong') { ws._lastPong = Date.now(); return; }
       // The Console Controller's messages need its code (Settings → Pages)
@@ -2012,8 +2047,9 @@ function start(cfg) {
         return;
       }
 
-      const db = Array.isArray(oscMsg.args) ? oscMsg.args[0] : undefined;
-      if (!Number.isFinite(db)) return;
+      const asked = Array.isArray(oscMsg.args) ? oscMsg.args[0] : undefined;
+      if (!Number.isFinite(asked)) return;
+      const db = Math.max(-150, Math.min(10, asked)); // the phone's range, as the other backends keep to
 
       const key = levelKey(ch, aux);
       const prevDb = levelCache.get(key);
@@ -2032,7 +2068,9 @@ function start(cfg) {
       }
       pacer.cancel(`lvl:${ch}:${aux}`); // this move supersedes a queued recall write
       sendLevelNow(ch, aux, inputCoord, sendCoord, silenced ? -Infinity : db);
-      broadcastToClients(oscMsg, ws);
+      // Only the address and the level: the phone's whole object used to be
+      // passed on, so a field added to it (a "config") reached every page
+      broadcastToClients({ address: oscMsg.address, args: [db] }, ws);
 
       ws._lastActivityAt = Date.now();
       let direction = null;
@@ -2409,8 +2447,12 @@ function getAuxNames() {
 // serverCfg when it runs, so swapping it in and re-sending the layout is
 // enough; phones refill their faders from levelCache, nothing goes to the desk.
 function applyConfigLive(cfg) {
+  const was = shared.silencingKeys(serverCfg, muteState, soloState);
   serverCfg = cfg;
   logEvent('config-live', `pushed to ${connections.length} clients`);
+  // A muted or soloed channel hidden from its mix (or shown again) changes
+  // what's silenced there: worked out again
+  for (const aux of shared.changedMixes(was, shared.silencingKeys(serverCfg, muteState, soloState))) applyMuteSolo(moduleBaseN, aux);
   if (!wss) return;
   const msg = JSON.parse(buildConfig());
   msg.config.liveUpdate = true;
@@ -2447,4 +2489,5 @@ module.exports = { getConnectedDevicesInfo, pushDevicePresets, getControlGroups,
   setServerErrorCallback, getOscLog, setOscTrafficCallback,
   startOscLogRecording, stopOscLogRecording, getOscLogRecordingStatus, oscLogRecordsFolder,
   fireSnapshot, setMute, setSolo, setChannelLabel, setAuxLabel, getStrips, primeStrips, setStrip,
+  setMixesRenumberedCallback,
 };

@@ -67,7 +67,7 @@ function normalize(data, filename) {
   let result;
   if (data?.app === 'JPMixer') {
     if (!['backup','mix-backup'].includes(data.type) || !Number.isInteger(data.version) || data.version < 1 || data.version > (data.type === 'backup' ? 2 : 1)) throw new Error('This backup format is not supported. Update JPMixer if it came from a newer version.');
-    result = { kind: data.type === 'backup' ? 'JPMixer backup' : 'My Mixes backup', appVersion: data.appVersion, config: data.config, presets: data.presets, presetAliases: data.presetAliases, scenes: data.scenes, homeLayouts: data.type === 'backup' ? data.homeLayouts : undefined, deviceStage: data.type === 'backup' ? data.deviceStage : undefined, consoleNames: data.type === 'backup' ? data.consoleNames : undefined, plugins: data.type === 'backup' ? data.plugins : undefined };
+    result = { kind: data.type === 'backup' ? 'JPMixer backup' : 'My Mixes backup', appVersion: data.appVersion, config: data.config, presets: data.presets, presetAliases: data.presetAliases, scenes: data.scenes, homeLayouts: data.type === 'backup' ? data.homeLayouts : undefined, deviceStage: data.type === 'backup' ? data.deviceStage : undefined, consoleNames: data.type === 'backup' ? data.consoleNames : undefined, plugins: data.type === 'backup' ? data.plugins : undefined, pluginData: data.type === 'backup' ? data.pluginData : undefined };
   } else if (filename.toLowerCase() === 'config.json' || (object(data) && ['consoleType','serverPort','pcoAppId','channelOverrides'].some(key => own(data,key)))) result = { kind:'Extracted configuration', config:data };
   else if (filename.toLowerCase() === 'scenes.json') result = { kind:'Extracted Ear Scenes', scenes:data };
   else if (filename.toLowerCase() === 'home-layouts.json') result = { kind:'Extracted Home page layouts', homeLayouts:data };
@@ -89,7 +89,7 @@ function normalize(data, filename) {
       // the whole file: it could carry markup into the Settings window
       for (const ov of Object.values(result.config.channelOverrides || {})) if (ov.icon !== undefined && !safeIcon(ov.icon)) delete ov.icon;
     } catch (e) {
-      const others = ['presets','scenes','homeLayouts','deviceStage','consoleNames','plugins'].some(key => result[key] !== undefined);
+      const others = ['presets','scenes','homeLayouts','deviceStage','consoleNames','plugins','pluginData'].some(key => result[key] !== undefined);
       if (!others) throw e;
       result.config = undefined; result.configProblem = e.message;
     }
@@ -105,7 +105,8 @@ function normalize(data, filename) {
   if (result.deviceStage !== undefined) result.deviceStage = deviceStageModule().cleanAll(result.deviceStage);
   if (result.consoleNames !== undefined) result.consoleNames = consoleNamesModule().cleanAll(result.consoleNames);
   if (result.plugins !== undefined) result.plugins = pluginsModule().cleanBackup(result.plugins);
-  if (result.config === undefined && result.presets === undefined && result.scenes === undefined && result.homeLayouts === undefined && result.deviceStage === undefined && result.consoleNames === undefined && result.plugins === undefined) throw new Error('No recognizable backup content was found.');
+  if (result.pluginData !== undefined) { result.pluginData = pluginsModule().cleanBackupData(result.pluginData); if (!Object.keys(result.pluginData).length) result.pluginData = undefined; }
+  if (result.config === undefined && result.presets === undefined && result.scenes === undefined && result.homeLayouts === undefined && result.deviceStage === undefined && result.consoleNames === undefined && result.plugins === undefined && result.pluginData === undefined) throw new Error('No recognizable backup content was found.');
   return result;
 }
 async function read(file) {
@@ -137,7 +138,7 @@ function describe(data, filename) {
     const empty = id === 'pcoCredentials' && (!data.config.pcoAppId || !data.config.pcoSecret);
     // An export made without passwords and keys (see auto-backup.js) — say so,
     // rather than leave the missing credentials option unexplained
-    const keptNote = { console: ['dlivePassword', 'the dLive password'], api: ['apiToken', 'the access token'], access: ['fohAccessCode', 'the access codes'], pco: ['pcoSecret', 'Planning Center credentials'], smaart: ['smaartPassword', 'the Smaart API password'] }[id];
+    const keptNote = { console: ['dlivePassword', 'the dLive sign-in (user name and password)'], api: ['apiToken', 'the access token'], access: ['fohAccessCode', 'the access codes'], pco: ['pcoSecret', 'Planning Center credentials'], smaart: ['smaartPassword', 'the Smaart API password'] }[id];
     const kept = keptNote && !own(data.config, keptNote[0]) ? ` This backup doesn’t include ${keptNote[1]}, so what’s set on this Mac is kept.` : '';
     sections.push({ id,label,description: empty ? 'This file has empty credentials. Selecting this will clear the corresponding current credentials.' : description + kept });
   }
@@ -146,6 +147,12 @@ function describe(data, filename) {
   if (data.deviceStage !== undefined) { const n = deviceStageModule().count(data.deviceStage); if (n.arrangements) sections.push({ id:'deviceStage',label:'Devices stage arrangement',description:`Where each phone’s card sits on the Devices page (${n.cards} card(s)). Replaces the arrangement for the same number of mixes; any other is kept.` }); }
   if (data.consoleNames !== undefined) { const n = consoleNamesModule().count(data.consoleNames); if (n.channels || n.auxes) sections.push({ id:'consoleNames',label:'Console names',description:`The channel and mix names the console last reported (${n.channels} channel(s), ${n.auxes} mix(es)), shown while it’s off. Replaces them for the same console type; names typed in JPMixer are part of Channel and Aux layout.` }); }
   if (data.plugins !== undefined) { const n = pluginsModule().countBackup(data.plugins); if (n.plugins) sections.push({ id:'plugins',label:'Plugins',description:`Which plugins are on (${n.on} of ${n.plugins}) and their settings. Replaces them for the same plugins; others are kept. A plugin that isn’t installed on this Mac takes its settings once it’s installed.` }); }
+  if (data.pluginData !== undefined) {
+    const n = pluginsModule().countBackupData(data.pluginData), parts = [];
+    if (n.patch !== null) parts.push(`Patch’s patch (${n.patch} stage box${n.patch === 1 ? '' : 'es'})`);
+    if (n.pages !== null) parts.push(`Custom Pages’ pages (${n.pages})`);
+    if (parts.length) sections.push({ id:'pluginData',label:'Plugin data',description:`${parts.join(' and ')}. Replaces what those plugins have on this Mac; each restarts to read it. A Custom Pages link keeps the key it has on this Mac when the backup doesn’t include one.` });
+  }
   if (data.scenes !== undefined) sections.push({ id:'scenes',label:'Ear Scenes',description:`${Object.keys(data.scenes).length} snapshot(s). Session data; cleared on app restart. Snapshot recall may use these when snapshots change.` });
   if (data.configProblem && sections.length) sections[0] = { ...sections[0], description: `${sections[0].description} This backup’s settings can’t be restored (${data.configProblem.replace(/\.$/, '')}); the rest of it can.` };
   if (!sections.length) throw new Error('No supported restore sections were found.');
@@ -158,7 +165,7 @@ function plan(data, selected, mode, current) {
   if (!['merge','replace'].includes(mode)) throw new Error('Choose how to restore My Mixes.');
   const config = copy(current); let configSelected = false;
   for (const [id,,,fields] of definitions) if (selected.includes(id)) for (const key of fields) if (own(data.config,key)) { config[key] = copy(data.config[key]); configSelected = true; }
-  return { config,configSelected,mixes:selected.includes('mixes'),scenes:selected.includes('scenes'),homeLayouts:selected.includes('homeLayouts'),deviceStage:selected.includes('deviceStage'),consoleNames:selected.includes('consoleNames'),plugins:selected.includes('plugins'),mode,selected:[...new Set(selected)] };
+  return { config,configSelected,mixes:selected.includes('mixes'),scenes:selected.includes('scenes'),homeLayouts:selected.includes('homeLayouts'),deviceStage:selected.includes('deviceStage'),consoleNames:selected.includes('consoleNames'),plugins:selected.includes('plugins'),pluginData:selected.includes('pluginData'),mode,selected:[...new Set(selected)] };
 }
 async function apply(data, selected, mode, deps) {
   const { config,presets,scenes,autoBackup } = deps;
@@ -169,7 +176,7 @@ async function apply(data, selected, mode, deps) {
   const previous = { config:copy(config.getAll()),presets:copy(presets.getAll()),aliases:copy(presets.getAliases()),scenes:copy(scenes.getAll()),homeLayouts:homeLayouts.getAll(),deviceStage:deviceStage.getAll(),consoleNames:consoleNames.getAll() };
   const work = plan(data,selected,mode,previous.config);
   const safetyBackup = await autoBackup.writeBackup('before-selected-restore');
-  let wroteConfig = false, wroteMixes = false, wroteScenes = false, wroteLayouts = false, wroteStage = false, wroteNames = false, pluginsBefore = null, mixes;
+  let wroteConfig = false, wroteMixes = false, wroteScenes = false, wroteLayouts = false, wroteStage = false, wroteNames = false, pluginsBefore = null, dataBefore = null, mixes;
   try {
     if (work.configSelected) { if (!config.save(work.config)) throw new Error('Could not save the selected settings.'); wroteConfig = true; }
     if (work.mixes) {
@@ -182,9 +189,11 @@ async function apply(data, selected, mode, deps) {
     if (work.deviceStage) { if (!deviceStage.importAll(data.deviceStage)) throw new Error('Could not restore the Devices stage arrangement.'); wroteStage = true; }
     if (work.consoleNames) { if (!consoleNames.importAll(data.consoleNames)) throw new Error('Could not restore the console names.'); wroteNames = true; }
     if (work.plugins) { pluginsBefore = plugins.restoreBackup(data.plugins); if (!pluginsBefore) throw new Error('Could not restore the plugins.'); }
-    return { ok:true,selected:work.selected,configChanged:wroteConfig,scenesChanged:wroteScenes,pluginsChanged:!!pluginsBefore,mixes,previousConfig:previous.config,safetyBackup };
+    if (work.pluginData) { try { dataBefore = await plugins.restoreData(data.pluginData); } catch (e) { throw new Error('Could not restore the plugin data: ' + e.message); } }
+    return { ok:true,selected:work.selected,configChanged:wroteConfig,scenesChanged:wroteScenes,pluginsChanged:!!pluginsBefore || !!dataBefore,mixes,previousConfig:previous.config,safetyBackup };
   } catch (error) {
     const rollback = [];
+    if (dataBefore) rollback.push(await plugins.putBackData(dataBefore).then(() => true, () => false));
     if (pluginsBefore) rollback.push(plugins.replaceState(pluginsBefore));
     if (wroteNames) rollback.push(consoleNames.replaceAll(previous.consoleNames));
     if (wroteStage) rollback.push(deviceStage.replaceAll(previous.deviceStage));

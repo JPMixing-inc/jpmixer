@@ -52,6 +52,7 @@ const { mountFoh } = require('./foh');
 const P = require('./m32-protocol');
 const { M32Client } = require('./m32-client');
 const { createPacedWriter } = require('./paced-writer');
+const { unsentReleases } = require('./unsent-releases');
 // Presets, Ear Scenes and mute/solo go through this; a musician's own
 // fader/pan move goes straight out.
 const pacer = createPacedWriter();
@@ -109,6 +110,11 @@ const silencedSends = new Map();
 const recentReleases = new Map();
 let RELEASE_RESEND_MS = 10000;
 const KEPT = Infinity;
+// Releases that couldn't reach the console before JPMixer stopped (a quit, or
+// a Save & Apply restart, while it was away): kept in a file as "ch:bus" and
+// switched on the next time JPMixer connects (see unsent-releases.js). By bus,
+// not mix: the bus links aren't read yet when they go out.
+const keptReleases = unsentReleases('m32', (type, detail) => logEvent(type, detail));
 // JPMixer's own writes, so what the console reports in the moment after
 // (its echo, or an answer to a question asked just before the write) doesn't
 // put a fader back: "lvl:ch:aux" | "pan:ch:aux" | "trk:strip:n" -> when.
@@ -353,10 +359,11 @@ function sendSolo(auxRaw, chRaw, on) {
 // always switches the send off, even one JPMixer thinks is off already:
 // that does nothing if it's right, and keeps the channel silent if it isn't.
 function applySilencing(aux) {
-  const anySolo = Object.values(soloState[aux] || {}).some(Boolean);
+  // A channel hidden from the mix's phones has no mute or solo there (shared-handlers.js silencer)
+  const off = shared.silencer(serverCfg, muteState, soloState, aux, chCount());
   for (let ch = 1; ch <= chCount(); ch++) {
     const key = levelKey(ch, aux);
-    const silenced = !!muteState[aux]?.[ch] || (anySolo && !soloState[aux]?.[ch]);
+    const silenced = off(ch);
     const entry = silencedSends.get(key);
     if (silenced && !entry) {
       recentReleases.delete(key);
@@ -741,6 +748,7 @@ function start(cfg) {
   serverCfg = cfg;
   connections = [];
   resetState();
+  keptReleases.load();
 
   oscLogFlushTimer = setInterval(() => {
     if (!oscLogBatch.length) return;
@@ -793,6 +801,8 @@ function start(cfg) {
     ws.on('message', shared.guarded(logEvent, (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch (_) { return; }
+      msg = shared.tidyMessage(msg);
+      if (!msg) return;
 
       if (msg.type === 'pong') { ws._lastPong = Date.now(); return; }
       // The Console Controller's messages need its code (Settings → Pages)
@@ -978,6 +988,12 @@ function start(cfg) {
       queueSendOn(ch, aux, true);
     }
     recentReleases.clear();
+    // And those that couldn't reach it before JPMixer last stopped
+    for (const key of keptReleases.take()) {
+      const [ch, bus] = key.split(':').map(Number);
+      if (ch < 1 || ch > P.INPUTS || bus < 1 || bus > P.BUSES || silencedSends.has(levelKey(ch, bus))) continue;
+      pacer.write(`kept:${key}`, () => m32 && m32.send(() => P.sendOn(ch, bus, true)), true);
+    }
     readEverything();
   });
   client.on('disconnected', () => {
@@ -1009,10 +1025,19 @@ function stop() {
   pacer.flush(); // queued writes are the state people asked for
   // Turn back on every send a mute/solo switched off. start() forgets this
   // state, so leaving them off would strand channels silent.
+  const unsent = [];
+  const keep = (key) => { const [ch, aux] = key.split(':').map(Number); for (const bus of busesOf(aux)) unsent.push(`${ch}:${bus}`); };
   for (const [key, entry] of silencedSends) {
     if (!entry.wasOn) continue;
     const [ch, aux] = key.split(':').map(Number);
     writeSendOn(ch, aux, true);
+    keep(key);
+  }
+  // The console away: those writes, and the releases still waiting for it,
+  // are kept for the next time JPMixer connects
+  if (m32) {
+    for (const [key, at] of recentReleases) if (at === KEPT || Date.now() - at < RELEASE_RESEND_MS) keep(key);
+    keptReleases.save(consoleConnected ? [] : unsent);
   }
   silencedSends.clear();
   // Close on the next turn: UDP sends queued in this tick are dropped if the
@@ -1050,8 +1075,12 @@ function getAuxNames() {
 // Save & Apply for settings that don't need a reconnect. Everything reads
 // serverCfg when it runs, so swapping it in and re-sending the layout is enough.
 function applyConfigLive(cfg) {
+  const was = shared.silencingKeys(serverCfg, muteState, soloState);
   serverCfg = cfg;
   logEvent('config-live', `pushed to ${connections.length} clients`);
+  // A muted or soloed channel hidden from its mix (or shown again) changes
+  // what's silenced there: worked out again
+  for (const aux of shared.changedMixes(was, shared.silencingKeys(serverCfg, muteState, soloState))) { applySilencing(aux); applyMuteSolo(aux); }
   if (wss) broadcastToClients(buildConfig({ liveUpdate: true }));
 }
 // The console's own counts are fixed (Settings' counts choose how many are used)

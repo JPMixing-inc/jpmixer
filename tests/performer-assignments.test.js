@@ -51,6 +51,14 @@ test('optional legacy linking copies levels/pans after safety backup and preserv
   const failed = harness(); failed.failBackup(); assert.equal((await failed.request('/performer-identity', { personId: '100', deviceId: 'phone', copyExisting: true })).ok, false); assert.equal(failed.store['pco-person:100'], undefined);
 });
 
+test('a phone asking to link over and over gets one safety backup every few minutes, not one each time', async () => {
+  const h = harness();
+  for (let i = 0; i < 5; i++) assert.equal((await h.request('/performer-identity', { personId: '100', deviceId: 'phone', copyExisting: true })).ok, true);
+  assert.equal(h.calls.filter(c => c === 'backup').length, 1);
+  assert.equal(h.calls.filter(c => c === 'import').length, 5, 'the mixes are still copied each time');
+  assert.equal((await h.request('/performer-identity', { personId: '100', deviceId: 'x'.repeat(201), copyExisting: true })).ok, false, 'an overlong phone id');
+});
+
 test('disabled assignment and PCO outages leave manual selection and saved mixes available', async () => {
   const h = harness(); h.cfg.pcoPhoneAssignments = false; assert.equal((await h.request('/performer-assignments')).enabled, false); assert.equal(h.calls.length, 0);
   assert.equal((await h.request('/performer-identity', { personId: '100' })).ok, false);

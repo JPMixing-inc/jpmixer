@@ -76,11 +76,16 @@
     }
     function pageCard(page) {
       const card = make('div', { class: 'custom-pages-page' });
+      // A card with changes not saved yet (a new page is one) is kept as it
+      // is when the list is drawn again: saving another page, a new link or
+      // coming back to this tab used to throw those changes away
+      card.pageId = page ? page.id : null;
+      card.dirty = !page;
       const name = make('input', { type: 'text', maxLength: 40, placeholder: 'YTH Wednesday', value: page ? page.name : '', 'aria-label': 'Page name' });
       const on = make('input', { type: 'checkbox', class: 'toggle', checked: page ? page.enabled : true, 'aria-label': 'Page on' });
       card.append(make('div', { class: 'custom-pages-row' }, make('label', { class: 'custom-pages-name' }, make('span', { class: 'sub', text: 'Name' }), name), make('label', { class: 'custom-pages-on' }, make('span', { class: 'sub', text: 'On' }), on)));
       const state = make('span', { class: 'sub custom-pages-state', role: 'status' });
-      const changed = () => { state.textContent = 'Not saved'; };
+      const changed = () => { state.textContent = 'Not saved'; card.dirty = true; };
       card.addEventListener('input', changed);
       card.addEventListener('change', changed);
 
@@ -99,8 +104,8 @@
         open.addEventListener('click', () => window.jpm.openFoh(url));
         const renew = make('button', { type: 'button', class: 'btn btn-sm', text: 'New link' });
         renew.addEventListener('click', async () => {
-          if (!confirm('Make a new link for this page? The old link and QR code stop working straight away.')) return;
-          try { ed = await call('newLink', { id: page.id }); draw(); } catch (e) { showNote(e.message, true); }
+          if (!confirm(`Make a new link for this page? The old link and QR code stop working straight away.${card.dirty ? ' Changes to this page that aren’t saved are lost.' : ''}`)) return;
+          try { ed = await call('newLink', { id: page.id }); card.dirty = false; draw(); } catch (e) { showNote(e.message, true); }
         });
         card.append(make('div', { class: 'custom-pages-link' }, qr,
           make('div', { class: 'custom-pages-link-info' }, make('span', { class: 'sub', text: page.enabled ? 'Link' : 'Link (the page is off: it shows that it isn’t available)' }), make('code', { text: url }), make('div', { class: 'custom-pages-actions' }, copy, open, renew))));
@@ -136,7 +141,7 @@
       remove.addEventListener('click', async () => {
         if (!page) { card.remove(); if (!list.children.length) draw(); return; }
         if (!confirm(`Remove “${page.name}”? Its link stops working.`)) return;
-        try { ed = await call('remove', { id: page.id }); draw(); } catch (e) { showNote(e.message, true); }
+        try { ed = await call('remove', { id: page.id }); card.dirty = false; draw(); } catch (e) { showNote(e.message, true); }
       });
       const save = make('button', { type: 'button', class: 'btn btn-primary btn-sm', text: 'Save page' });
       save.addEventListener('click', async () => {
@@ -147,6 +152,7 @@
         }).filter((f) => f.kind && Number.isInteger(f.n));
         try {
           ed = await call('save', { page: { id: page ? page.id : undefined, name: name.value, enabled: on.checked, mutes: mutes.checked, companion: comp.checked, columns: Number(cols.value), rows: Number(rows.value), faders: picked } });
+          card.dirty = false; // drawn again from what was saved
           draw();
           showNote('');
         } catch (e) { state.textContent = ''; showNote(e.message, true); }
@@ -157,9 +163,12 @@
     function draw() {
       showNote(!ed.console.supported ? 'This console’s faders can’t be moved from JPMixer: Custom Pages work with DiGiCo, dLive and LV1.'
         : ed.console.connected ? '' : 'The console isn’t connected: its channels show here, and on the pages, once it is.');
+      const kept = [...list.querySelectorAll('.custom-pages-page')].filter((c) => c.dirty);
+      const keptById = new Map(kept.filter((c) => c.pageId).map((c) => [c.pageId, c]));
       list.textContent = '';
-      if (!ed.pages.length) list.append(make('p', { class: 'sub custom-pages-empty', text: 'No pages yet. Click New page to make one.' }));
-      for (const p of ed.pages) list.append(pageCard(p));
+      for (const c of kept) if (!c.pageId) list.append(c); // new pages not saved yet, first as before
+      if (!ed.pages.length && !list.children.length) list.append(make('p', { class: 'sub custom-pages-empty', text: 'No pages yet. Click New page to make one.' }));
+      for (const p of ed.pages) list.append(keptById.get(p.id) || pageCard(p)); // one removed meanwhile isn't kept
       add.disabled = ed.pages.length >= ed.limits.pages;
     }
     add.addEventListener('click', () => {

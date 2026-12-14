@@ -90,8 +90,12 @@
     }
 
     // Every row of the table B-tree rooted at page `root`
-    function walk(root, fn, depth = 0) {
-      if (depth > 30) throw new Error('The session file looks damaged (a table loops).');
+    // Each page once: a page pointing back at itself (or round in a circle)
+    // made this run practically forever, though never deeper than 30
+    function walk(root, fn, depth = 0, seen = new Set()) {
+      if (depth > 30 || seen.has(root)) throw new Error('The session file looks damaged (a table loops).');
+      if (!Number.isInteger(root) || root < 1 || root > pageCount) throw new Error('The session file looks damaged.');
+      seen.add(root);
       const base = pageAt(root);
       const h = base + (root === 1 ? 100 : 0);
       const type = bytes[h];
@@ -104,8 +108,8 @@
           fn(rowid, record(payload(c + a + b, len)));
         }
       } else if (type === 0x05) { // interior: children, then the rightmost
-        for (let i = 0; i < cells; i++) walk(dv.getUint32(base + dv.getUint16(h + 12 + i * 2)), fn, depth + 1);
-        walk(dv.getUint32(h + 8), fn, depth + 1);
+        for (let i = 0; i < cells; i++) walk(dv.getUint32(base + dv.getUint16(h + 12 + i * 2)), fn, depth + 1, seen);
+        walk(dv.getUint32(h + 8), fn, depth + 1, seen);
       } else {
         throw new Error('This table can’t be read (it isn’t a plain table).');
       }

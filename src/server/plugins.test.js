@@ -368,3 +368,119 @@ test('several cards, on every Home page or only FOH, with buttons and a text box
   plugins.save({ stage: { enabled: false } });
   await plugins.apply();
 });
+
+test('replacing a plugin that’s on: it stays on only from the approved list and asking for nothing new', async () => {
+  const copy = (version, permissions) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'jpmixer-replace-'));
+    fs.writeFileSync(path.join(folder, 'plugin.json'), JSON.stringify({ id: 'swap-me', name: 'Swap me', version, permissions, settings: [{ key: 'note', label: 'Note', type: 'text', default: '' }] }));
+    fs.writeFileSync(path.join(folder, 'index.js'), 'module.exports = async () => {};');
+    return folder;
+  };
+  const on = () => plugins.list().find((p) => p.id === 'swap-me').enabled;
+  try {
+    assert.equal((await plugins.install(copy('1.0.0', ['card']), { origin: 'file' })).ok, true);
+    assert.equal(on(), false, 'a new one starts off');
+    plugins.save({ 'swap-me': { enabled: true } });
+    assert.equal(plugins.replaceKeepsOn('swap-me', { permissions: ['card'] }, 'catalog'), true);
+    assert.equal((await plugins.install(copy('1.0.1', ['card']), { origin: 'catalog' })).ok, true);
+    assert.equal(on(), true, 'an approved update asking for the same stays on');
+    assert.equal((await plugins.install(copy('1.1.0', ['card', 'console']), { origin: 'catalog' })).ok, true);
+    assert.equal(on(), false, 'asking for more: off until it’s turned on again');
+    plugins.save({ 'swap-me': { enabled: true } });
+    assert.equal((await plugins.install(copy('1.1.1', ['card']), { origin: 'file' })).ok, true);
+    assert.equal(on(), false, 'imported from a file: off');
+  } finally {
+    plugins.forget('swap-me');
+    fs.rmSync(path.join(plugins.pluginsDir(), 'swap-me'), { recursive: true, force: true });
+  }
+});
+
+test('quitting kills a plugin stuck in a loop instead of leaving it running', async () => {
+  plugins._reset();
+  makePlugin('stuck', { id: 'stuck', name: 'Stuck', permissions: ['card'], settings: [{ key: 'note', label: 'Note', type: 'text' }] }, `
+    module.exports = (jp) => { jp.card.show({ value: 'looping' }); setTimeout(() => { for (;;) {} }, 50); };
+  `);
+  plugins.save({ stuck: { enabled: true } });
+  await plugins.start({ allowed: true });
+  await until(() => plugins.cards().find((c) => c.id === 'stuck')?.card?.value === 'looping');
+  const child = plugins._running.get('stuck').child;
+  await new Promise((r) => setTimeout(r, 200));
+  // What main.js does: ask them to stop, wait a little less than the grace
+  // period, then kill what's left
+  const stopping = plugins.stopAll();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(child.exitCode, null, 'the stop message alone doesn’t end it');
+  assert.equal(plugins.killAll(), 1);
+  await stopping;
+  assert.equal(child.signalCode, 'SIGKILL');
+  assert.equal(plugins.killAll(), 0, 'nothing left');
+});
+
+test('a replace that fails half way puts the old copy back', async () => {
+  const copy = (version) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'jpmixer-replace-'));
+    fs.writeFileSync(path.join(folder, 'plugin.json'), JSON.stringify({ id: 'keep-old', name: 'Keep old', version, permissions: ['card'], settings: [{ key: 'note', label: 'Note', type: 'text', default: '' }] }));
+    fs.writeFileSync(path.join(folder, 'index.js'), 'module.exports = async () => {};');
+    return folder;
+  };
+  const target = path.join(plugins.pluginsDir(), 'keep-old');
+  const version = () => JSON.parse(fs.readFileSync(path.join(target, 'plugin.json'), 'utf8')).version;
+  const rename = fs.renameSync;
+  try {
+    assert.equal((await plugins.install(copy('1.0.0'))).ok, true);
+    // Moving the new copy in fails (as a file Windows holds open can make it)
+    fs.renameSync = (from, to) => {
+      if (path.basename(from).startsWith('.adding-')) throw new Error('EPERM: operation not permitted');
+      return rename(from, to);
+    };
+    const result = await plugins.install(copy('2.0.0'));
+    fs.renameSync = rename;
+    assert.equal(result.ok, false);
+    assert.equal(version(), '1.0.0', 'the old copy is back where it was');
+    assert.deepEqual(fs.readdirSync(plugins.pluginsDir()).filter((n) => n.startsWith('.')), [], 'nothing left over');
+    assert.equal((await plugins.install(copy('2.0.0'))).ok, true);
+    assert.equal(version(), '2.0.0');
+    assert.deepEqual(fs.readdirSync(plugins.pluginsDir()).filter((n) => n.startsWith('.')), [], 'the replaced copy is removed');
+  } finally {
+    fs.renameSync = rename;
+    plugins.forget('keep-old');
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+});
+
+test('after JPMixer updates, its own plugins that are older and unchanged take the copy it comes with; settings and on stay', async () => {
+  plugins._reset();
+  const bundled = plugins.bundledVersion('patch');
+  const older = fs.mkdtempSync(path.join(os.tmpdir(), 'jpmixer-old-patch-'));
+  fs.cpSync(plugins.checkBundled('patch').folder, older, { recursive: true });
+  const manifestFile = path.join(older, 'plugin.json');
+  fs.writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifestFile, 'utf8')), version: '0.9.0' }));
+  const installed = path.join(plugins.pluginsDir(), 'patch');
+  const versionNow = () => JSON.parse(fs.readFileSync(path.join(installed, 'plugin.json'), 'utf8')).version;
+  try {
+    // As if from the approved list some time ago
+    assert.equal((await plugins.install(older, { origin: 'catalog' })).ok, true);
+    plugins.save({ patch: { enabled: true, settings: { kept: 'yes' } } });
+    fs.mkdirSync(plugins.dataDir('patch'), { recursive: true });
+    fs.writeFileSync(path.join(plugins.dataDir('patch'), 'patch.json'), '{"sockets":1}');
+    const result = await plugins.updateOfficialFromBundled();
+    assert.deepEqual(result.patch, { ok: true, from: '0.9.0', to: bundled });
+    assert.equal(versionNow(), bundled);
+    const entry = plugins.list().find((p) => p.id === 'patch');
+    assert.equal(entry.enabled, true, 'it was on: it stays on');
+    assert.equal(fs.readFileSync(path.join(plugins.dataDir('patch'), 'patch.json'), 'utf8'), '{"sockets":1}', 'its data is kept');
+    assert.deepEqual(await plugins.updateOfficialFromBundled(), {}, 'up to date: nothing to do');
+
+    // A copy changed by hand is left alone
+    assert.equal((await plugins.install(older, { origin: 'catalog' })).ok, true);
+    fs.appendFileSync(path.join(installed, 'index.js'), '\n// changed\n');
+    plugins._reset();
+    assert.deepEqual(await plugins.updateOfficialFromBundled(), {});
+    assert.equal(versionNow(), '0.9.0');
+  } finally {
+    await plugins.stopAll();
+    plugins.forget('patch');
+    fs.rmSync(installed, { recursive: true, force: true });
+    fs.rmSync(plugins.dataDir('patch'), { recursive: true, force: true });
+  }
+});

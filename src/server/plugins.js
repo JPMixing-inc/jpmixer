@@ -793,6 +793,7 @@ function start(given = {}) {
   provided.clear();
   if (started) return apply();
   started = true;
+  removeLeftovers();
   pushTimers = [
     setInterval(() => push('console'), CONSOLE_PUSH_MS),
     setInterval(() => push('planningCenter'), PCO_PUSH_MS),
@@ -905,6 +906,37 @@ async function installBundled(id) {
   return check.ok ? install(check.folder, { origin: 'bundled' }) : check;
 }
 
+// > 0 when version a is newer than b (x.y.z)
+function versionNewer(a, b) {
+  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0), pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  return 0;
+}
+
+// After JPMixer updates: each of JPMixer's own plugins that's installed,
+// unchanged since it was installed, and older than the copy that comes with
+// this JPMixer is replaced by that copy (installing a plugin never updated it
+// when the app did, so Macs kept old versions). Its settings and data are
+// kept; one that's on stays on unless the new version asks for more
+// (install()). A copy changed by hand, or a newer one from the approved list,
+// is left as it is. The integrations (Shure, Smaart, Companion) are done by
+// integrations.js. { id: { ok, from, to } or { ok: false, error } }
+async function updateOfficialFromBundled(log = () => {}) {
+  const out = {};
+  for (const id of Object.keys(OFFICIAL)) {
+    if (isIntegrationId(id) || installingIds.has(id)) continue;
+    const entry = scan().find((e) => e.id === id && e.manifest);
+    if (!entry) continue;
+    const bundled = bundledVersion(id), from = entry.manifest.version;
+    if (!bundled || versionNewer(bundled, from) <= 0) continue;
+    if (!isOfficial(entry, { fresh: true })) { log(`${entry.manifest.name} ${from} isn’t updated to ${bundled}: it was changed after it was installed.`); continue; }
+    const result = await installBundled(id);
+    out[id] = result.ok ? { ok: true, from, to: bundled } : { ok: false, error: result.error };
+    log(result.ok ? `Updated ${entry.manifest.name} from ${from} to ${bundled} (the copy that comes with JPMixer).` : `Couldn’t update ${entry.manifest.name} to ${bundled}: ${result.error}`);
+  }
+  return out;
+}
+
 // Quitting: ask each to stop, and don't wait (each also exits when JPMixer's
 // end of the channel closes)
 function stopAll() {
@@ -915,6 +947,19 @@ function stopAll() {
   started = false;
   const all = [...running.keys()].map(stopOne);
   return Promise.all(all);
+}
+
+// The last step of quitting: a plugin that hasn't exited by now (stuck in a
+// loop, so it never reads the stop message or notices the channel closing)
+// would be left running with no JPMixer. Kill whatever is still there.
+function killAll() {
+  let killed = 0;
+  for (const run of running.values()) {
+    const child = run.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null) continue;
+    try { child.kill('SIGKILL'); killed++; } catch (_) {}
+  }
+  return killed;
 }
 
 // ── For Settings ──
@@ -1010,30 +1055,66 @@ function previewInstall(source) {
   const existing = scan().find((e) => e.manifest && e.manifest.id === read.manifest.id);
   return { ok: true, manifest: read.manifest, existing: existing ? existing.manifest : null };
 }
+// Replacing a plugin that's on: it stays on only when the new copy is from
+// the approved list (or the copy that comes with JPMixer) and asks for
+// nothing the old one didn't. Imported from a file, or asking for more, it's
+// turned off, so its permissions are shown before it runs. It used to stay
+// on with whatever it asked for, while the prompt said it stays off.
+function replaceKeepsOn(id, manifest, origin) {
+  loadState();
+  if (!Object.hasOwn(state, id) || state[id].enabled !== true || origin === 'file') return false;
+  const old = scan().find((e) => e.manifest && e.manifest.id === id);
+  if (!old) return false;
+  const had = new Set(old.manifest.permissions || []);
+  return (manifest.permissions || []).every((p) => had.has(p));
+}
 // `origin`: 'catalog' (the approved list) or 'file' (imported)
+// Deletes a replaced copy; a file Windows still holds open can stop that, so
+// what's left (its name starts with a dot, so it's never loaded) is tried
+// again the next time JPMixer starts
+function removeLeftover(folder) {
+  try { fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch (_) {}
+}
+function removeLeftovers() {
+  let names = [];
+  try { names = fs.readdirSync(pluginsDir()); } catch (_) { return; }
+  for (const name of names) if (/^\.(?:adding|removing)-/.test(name) && !installingIds.size) removeLeftover(path.join(pluginsDir(), name));
+}
+
 async function install(source, { origin = 'file' } = {}) {
   const check = previewInstall(source);
   if (!check.ok) return check;
   const id = check.manifest.id;
   if (installingIds.has(id)) return { ok: false, error: 'It’s being installed already.' };
+  const keepOn = check.existing ? replaceKeepsOn(id, check.manifest, origin) : false; // before the old copy goes
   installingIds.add(id); // nothing starts the old copy while its folder is swapped
   const target = path.join(pluginsDir(), id);
-  const temp = path.join(pluginsDir(), `.adding-${id}-${Date.now()}`);
+  const stamp = Date.now();
+  const temp = path.join(pluginsDir(), `.adding-${id}-${stamp}`);
+  // The old copy is moved aside, not deleted, until the new one is in place:
+  // deleting first (on Windows a file still held open makes it fail half way)
+  // could leave neither copy. If anything fails, the old one is put back.
+  const aside = []; // [where it was, where it went]
   try {
     fs.mkdirSync(pluginsDir(), { recursive: true });
     fs.cpSync(source, temp, { recursive: true, verbatimSymlinks: true });
     await stopOne(id);
     const found = check.existing ? scan().find((e) => e.manifest && e.manifest.id === id) : null;
     const old = found ? found.folder : null; // gone in the meantime: nothing to replace
-    if (old) fs.rmSync(old, { recursive: true, force: true });
-    if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
+    for (const folder of new Set([old, target].filter((f) => f && fs.existsSync(f)))) {
+      const to = path.join(pluginsDir(), `.removing-${id}-${stamp}-${aside.length}`);
+      fs.renameSync(folder, to);
+      aside.push([folder, to]);
+    }
     fs.renameSync(temp, target);
   } catch (e) {
     try { fs.rmSync(temp, { recursive: true, force: true }); } catch (_) {}
+    for (const [was, to] of aside.reverse()) { try { if (!fs.existsSync(was)) fs.renameSync(to, was); } catch (_) {} }
     installingIds.delete(id);
     await apply();
     return { ok: false, error: `Couldn’t copy it: ${e.message}` };
   }
+  for (const [, to] of aside) removeLeftover(to);
   installingIds.delete(id);
   crashed.delete(id);
   loadState();
@@ -1042,6 +1123,7 @@ async function install(source, { origin = 'file' } = {}) {
   let files = null;
   if ((origin === 'catalog' || origin === 'bundled') && Object.hasOwn(OFFICIAL, id)) { try { files = hashFiles(target); } catch (_) { files = null; } }
   state[id] = { enabled: false, settings: {}, ...(state[id] || {}), source: origin, ...(files ? { files } : {}) };
+  if (!keepOn) state[id].enabled = false;
   if (!files) delete state[id].files;
   officialChecks.delete(id);
   scanned = { at: 0, list: [] }; // the folder changed: read it again next time
@@ -1332,6 +1414,103 @@ function restoreBackup(data) {
   state = previous;
   return null;
 }
+// ── Plugin data in backups ──
+// JPMixer's own plugins whose work is in a file of their own: Patch's patch
+// and Custom Pages' pages (which plugins.json, above, doesn't hold). Each
+// plugin reads its file as it starts, so a restore stops it, writes the file
+// and starts it again. A Custom Pages link's key opens the page: like a
+// password, it's left out of an export without them, and a restore of one
+// keeps this Mac's key for the same page (a page new here gets a new link).
+const BACKUP_DATA = { patch: 'patch.json', 'custom-pages': 'pages.json' };
+const MAX_DATA_BYTES = 5 * 1024 * 1024;
+const PAGE_KEY = /^[A-Za-z0-9_-]{24}$/;
+function readDataFile(id) {
+  const file = path.join(dataDir(id), BACKUP_DATA[id]);
+  const st = fs.statSync(file);
+  if (!st.isFile() || st.size > MAX_DATA_BYTES) throw new Error('too big');
+  return fs.readFileSync(file, 'utf8');
+}
+function backupData({ includeCredentials = true } = {}) {
+  const out = {};
+  for (const id of Object.keys(BACKUP_DATA)) {
+    let value;
+    try { value = JSON.parse(readDataFile(id)); } catch (_) { continue; } // none yet, or unreadable: left out
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    if (!includeCredentials && id === 'custom-pages' && Array.isArray(value.pages)) {
+      value = { ...value, pages: value.pages.map((p) => { const rest = { ...(p || {}) }; delete rest.key; return rest; }) };
+    }
+    out[id] = value;
+  }
+  return out;
+}
+function cleanBackupData(data) {
+  const out = {};
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return out;
+  for (const id of Object.keys(BACKUP_DATA)) {
+    const v = Object.hasOwn(data, id) ? data[id] : null;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    let text;
+    try { text = JSON.stringify(v); } catch (_) { continue; }
+    if (text.length > MAX_DATA_BYTES) continue;
+    if (id === 'patch' && !Array.isArray(v.boxes)) continue;
+    if (id === 'custom-pages' && !Array.isArray(v.pages)) continue;
+    out[id] = JSON.parse(text);
+  }
+  return out;
+}
+const countBackupData = (data) => {
+  const clean = cleanBackupData(data);
+  return { patch: clean.patch ? clean.patch.boxes.length : null, pages: clean['custom-pages'] ? clean['custom-pages'].pages.length : null };
+};
+// Writes each plugin's file while it's stopped, then starts what's on again.
+// → { id: the file's text before (null: there was none) }, for putBackData
+async function writeDataFiles(files) {
+  const ids = Object.keys(files);
+  for (const id of ids) installingIds.add(id); // not started again mid-write
+  const before = {};
+  try {
+    for (const id of ids) {
+      await stopOne(id);
+      const file = path.join(dataDir(id), BACKUP_DATA[id]);
+      try { before[id] = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; before[id] = null; }
+      if (files[id] === null) { fs.rmSync(file, { force: true }); continue; }
+      fs.mkdirSync(dataDir(id), { recursive: true });
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, files[id]);
+      fs.renameSync(tmp, file);
+    }
+  } catch (e) {
+    // Back as they were, for those already written
+    for (const [id, text] of Object.entries(before)) {
+      const file = path.join(dataDir(id), BACKUP_DATA[id]);
+      try { if (text === null) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, text); } catch (_) {}
+    }
+    for (const id of ids) installingIds.delete(id);
+    await apply();
+    throw e;
+  }
+  for (const id of ids) installingIds.delete(id);
+  await apply();
+  return before;
+}
+async function restoreData(data) {
+  const clean = cleanBackupData(data);
+  const files = {};
+  for (const [id, value] of Object.entries(clean)) {
+    if (id === 'custom-pages') {
+      let keys = new Map();
+      try { keys = new Map((JSON.parse(readDataFile(id)).pages || []).filter((p) => p && PAGE_KEY.test(String(p.key))).map((p) => [p.id, p.key])); } catch (_) {}
+      value.pages = value.pages.map((p) => (p && typeof p === 'object' && !PAGE_KEY.test(String(p.key))
+        ? { ...p, key: keys.get(p.id) || crypto.randomBytes(18).toString('base64url') }
+        : p));
+    }
+    files[id] = JSON.stringify(value);
+  }
+  if (!Object.keys(files).length) return {};
+  return writeDataFiles(files);
+}
+const putBackData = (before) => writeDataFiles(before || {});
+
 function replaceState(saved) {
   state = toNullProto(JSON.parse(JSON.stringify(saved || {})));
   return saveState();
@@ -1339,11 +1518,12 @@ function replaceState(saved) {
 
 module.exports = {
   backupAll, cleanBackup, countBackup, restoreBackup, replaceState,
+  backupData, cleanBackupData, countBackupData, restoreData, putBackData,
   processes, pages, callPage, mountPluginPages, _pageToken: (id) => pageToken(id),
-  setIntegrations, noteIntegrationSettings, bundledVersion, onShare, callIntegration, officialState, installBundled, checkBundled, bundledCatalog, isIntegrationId, OFFICIAL, bundledDir,
+  setIntegrations, noteIntegrationSettings, bundledVersion, versionNewer, updateOfficialFromBundled, onShare, callIntegration, officialState, installBundled, checkBundled, bundledCatalog, isIntegrationId, OFFICIAL, bundledDir,
   isRunning: (id) => { const run = running.get(id); return !!(run && run.child); },
   isInstalled: (id) => scanSoon().some((e) => e.id === id && e.manifest),
-  start, turnOffOthers, apply, restart, stopAll, stopOne, list, getLog, save, forget, cards, pressCard, cardImage, runningTimers, readManifest, scan, previewInstall, install,
+  start, turnOffOthers, apply, restart, stopAll, killAll, stopOne, list, getLog, save, forget, cards, pressCard, cardImage, runningTimers, readManifest, scan, previewInstall, install, replaceKeepsOn,
   pluginsDir, dataDir, PERMISSIONS,
   _cleanCard: cleanCard, _coerce: coerce, _running: running,
   _setRestartDelays: (list) => { RESTART_DELAYS_MS.splice(0, RESTART_DELAYS_MS.length, ...list); },

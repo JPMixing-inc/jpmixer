@@ -170,10 +170,44 @@ function auxChannels(ov) {
 // list (not hidden in Settings). A saved mix or Ear Scene only changes these:
 // a hidden channel's send is the engineer's, and a phone couldn't undo it.
 function channelOnMix(cfg, aux, ch) {
+  return mixShows(cfg, aux)(ch);
+}
+// The same as a test for one mix, worked out once (a mix's own list is read
+// once, not for every channel)
+function mixShows(cfg, aux) {
   const own = auxChannels(((cfg && cfg.auxOverrides) || {})[String(aux)]);
-  if (own) return own.includes(Number(ch));
-  const ov = ((cfg && cfg.channelOverrides) || {})[String(ch)];
-  return !(ov && ov.enabled === false);
+  if (own) { const set = new Set(own); return (ch) => set.has(Number(ch)); }
+  const overrides = (cfg && cfg.channelOverrides) || {};
+  return (ch) => { const ov = overrides[String(ch)]; return !(ov && ov.enabled === false); };
+}
+
+// Mute and solo in a mix. A channel the mix's phones don't show has no mute
+// or solo there: nobody can see it to take them off. A mute kept on a hidden
+// channel held its send off for good (the engineer turning it back up was
+// undone), and a solo on one held the rest of the mix silent. Shown again,
+// its mute or solo is back. `chMax`: only channels the console has count
+// for a solo (one past its count can't be released either).
+// silencer(...)(ch): whether channel ch is held silent in this mix.
+function silencer(cfg, muteState, soloState, aux, chMax = Infinity) {
+  const shows = mixShows(cfg, aux);
+  const mutes = muteState[aux] || {}, solos = soloState[aux] || {};
+  const anySolo = Object.entries(solos).some(([ch, on]) => on && Number(ch) <= chMax && shows(ch));
+  return (ch) => (!!mutes[ch] && shows(ch)) || (anySolo && !(solos[ch] && shows(ch)));
+}
+// What silences each mix with mutes or solos ({ aux: key }), so a Settings
+// change that hides or shows a channel can tell which mixes it changed
+function silencingKeys(cfg, muteState, soloState) {
+  const out = {};
+  for (const aux of new Set([...Object.keys(muteState), ...Object.keys(soloState)])) {
+    const shows = mixShows(cfg, aux);
+    const on = (state) => Object.entries(state[aux] || {}).filter(([ch, v]) => v && shows(ch)).map(([ch]) => ch).sort().join(',');
+    out[aux] = `${on(muteState)}|${on(soloState)}`;
+  }
+  return out;
+}
+// The mixes whose key differs (as numbers)
+function changedMixes(before, after) {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((aux) => before[aux] !== after[aux]).map(Number);
 }
 
 // The phone/monitor channel list, the same on every console: Settings'
@@ -237,4 +271,27 @@ const plainMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {
 // a few kB. The default (100 MB) let one message tie the server up.
 const MAX_PAYLOAD = 1024 * 1024;
 
-module.exports = { channelOnMix, plainMap, MAX_PAYLOAD, handleSharedMessage, broadcastActivity, pushDevicePresets, relabel, sliderToDb, guarded, buildChannelList, auxGroupNames, auxChannels, consoleNameOr };
+// Every phone message goes through this first, on every backend. A page can
+// send anything: a message that isn't an object (JSON "null" threw on
+// msg.type), or a device id, mix name or scene name a megabyte long that was
+// kept and sent on to every other page (the Devices view, scene-deleted,
+// preset-loaded). Returns the message to handle, or null to ignore it.
+const MAX_ID = 128, MAX_NAME = 64, MAX_AUX_TEXT = 4;
+const SCENE_TYPES = new Set(['save-scene', 'delete-scene', 'request-scene', 'recall-scene']);
+function tidyMessage(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return null;
+  if (msg.type === 'identify') {
+    const id = msg.deviceId;
+    if (id != null && id !== '' && (typeof id !== 'string' || id.length > MAX_ID)) return null;
+  }
+  if (msg.type === 'apply-preset' && msg.name != null) msg.name = String(msg.name).slice(0, MAX_NAME);
+  if (SCENE_TYPES.has(msg.type) || msg.type === 'apply-preset') {
+    // A mix number: anything longer isn't one
+    if (msg.aux != null && (typeof msg.aux === 'object' || String(msg.aux).length > MAX_AUX_TEXT)) return null;
+    // scenes.js holds no longer name, so there's nothing it could be
+    if (SCENE_TYPES.has(msg.type) && msg.snapshot != null && (typeof msg.snapshot !== 'string' || msg.snapshot.length > MAX_NAME)) return null;
+  }
+  return msg;
+}
+
+module.exports = { tidyMessage, channelOnMix, mixShows, silencer, silencingKeys, changedMixes, plainMap, MAX_PAYLOAD, handleSharedMessage, broadcastActivity, pushDevicePresets, relabel, sliderToDb, guarded, buildChannelList, auxGroupNames, auxChannels, consoleNameOr };

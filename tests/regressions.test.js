@@ -1050,3 +1050,141 @@ test('a mix with its own channel list: every console sends it, cleaned, and the 
     assert.match(read(`src/server/${f}.js`), /channels:\s+shared\.auxChannels\(ov\)/, `${f} sends each mix's own channel list`);
   }
 });
+
+test('DiGiCo: an iPad asking which snapshot is current, or for the names, doesn\'t recall its Ear Scene again', () => {
+  const h = serverHarness();
+  h.run(`ipadPorts.set('192.0.2.9', { ip: '192.0.2.9', sendPort: 9000, name: 'iPad' })`);
+  const recalls = () => h.socket.sent.filter(m => m.type === 'scene-recalled').length;
+  const fromIpad = (address) => h.ports.at(-1).emit('message', { address, args: [] }, null, { address: '192.0.2.9', port: 9000 });
+  h.echo({ address: '/Snapshots/Current_Snapshot', args: [1] });
+  h.echo({ address: '/Snapshots/name', args: [1, 'A'] });
+  h.clock.advance(400);
+  assert.equal(recalls(), 1);
+  // The iPad asks which one is current; the console answers JPMixer: the same one
+  fromIpad('/Snapshots/Current_Snapshot/?');
+  const mark = h.ports.at(-1).sent.length;
+  h.echo({ address: '/Snapshots/Current_Snapshot', args: [1] });
+  assert.ok(!h.ports.at(-1).sent.slice(mark).some(m => m.address === '/Snapshots/names/?'), 'the same snapshot: nothing asked');
+  // The iPad asks for the names; the answer includes the current one
+  fromIpad('/Snapshots/names/?');
+  h.echo({ address: '/Snapshots/name', args: [1, 'A'] });
+  h.clock.advance(400);
+  assert.equal(recalls(), 1, 'no second recall over the performers\' moves');
+  // The engineer fires the same snapshot again on the desk: that still recalls
+  h.echo({ address: '/Snapshots/Current_Snapshot', args: [1] });
+  h.echo({ address: '/Snapshots/name', args: [1, 'A'] });
+  h.clock.advance(400);
+  assert.equal(recalls(), 2);
+  // And a different one
+  h.echo({ address: '/Snapshots/Current_Snapshot', args: [2] });
+  h.echo({ address: '/Snapshots/name', args: [2, 'B'] });
+  h.clock.advance(400);
+  assert.equal(recalls(), 3);
+});
+
+test('DiGiCo: a phone\'s fader move reaches other pages and the cache as just its address and value', () => {
+  const h = serverHarness();
+  h.run('globalThis.otherGot = []; connections.push({ readyState: 1, send: (p) => otherGot.push(JSON.parse(p)) })');
+  h.send({ address: level(1), args: [-12], config: { aux: [], channels: [] }, type: 'device-presets' });
+  h.send({ address: '/Aux_Outputs/1/EQ/eq_in', args: [1], config: { aux: [] } });
+  const got = h.run('JSON.stringify(otherGot)');
+  assert.deepEqual(JSON.parse(got).filter(m => m.address === level(1)), [{ address: level(1), args: [-12] }]);
+  assert.ok(!JSON.parse(got).some(m => m.config || m.type === 'device-presets'), got);
+  assert.equal(h.run(`JSON.stringify(cache.get(${JSON.stringify(level(1))}))`), JSON.stringify({ address: level(1), args: [-12] }));
+});
+
+test('a performer who picked another mix by hand isn\'t moved back to their assigned one on a reconnect', async () => {
+  const el = () => ({ hidden: false, open: false, textContent: '', value: '', checked: false, disabled: false, addEventListener() {}, replaceChildren() {}, add() {} });
+  const els = new Map();
+  const picks = [];
+  let people = [{ personId: 'p1', name: 'Sam', roles: ['Vocals'], aux: 5 }];
+  const bridge = {
+    profile: { personId: 'p1', name: 'Sam', aux: 5 }, ready: true, physicalDeviceId: 'phone',
+    selectAssigned(aux) { picks.push(aux); return true; },
+    activate(p) { this.profile = p ? { personId: p.personId, name: p.name, aux: p.aux } : null; },
+  };
+  const context = vm.createContext({
+    globalThis: null, console: quiet, location: { search: '' }, URLSearchParams,
+    Option: function Option(text, value) { this.text = text; this.value = value; },
+    document: { getElementById: id => (els.has(id) ? els.get(id) : els.set(id, el()).get(id)), addEventListener() {}, body: { classList: { add() {}, remove() {} } } },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true, enabled: true, people }) }),
+  });
+  context.globalThis = context;
+  context.mixerIdentityBridge = bridge;
+  vm.runInContext(read('src/mixer/performer-identity.js'), context);
+  const refresh = () => context.performerIdentity.refresh();
+  await refresh(); // the page opens
+  assert.deepEqual(picks, [5], 'the assigned mix, once the page loads');
+  await refresh(); // a reconnect (iPhone waking), after they picked mix 7 by hand
+  assert.deepEqual(picks, [5], 'left on the mix they picked');
+  people = [{ ...people[0], aux: 6 }]; // the engineer changes their assignment
+  await refresh();
+  assert.deepEqual(picks, [5, 6], 'a changed assignment still moves them');
+});
+
+test('My Mixes keep pans only from a mix that has them, and don\'t send all-centre pans from an older save', () => {
+  const source = read('src/mixer/mixer.js');
+  assert.match(source, /if \(selectedPan\) panInputs\.forEach\(\(s, idx\) => \{ if \(s\) pans\[String\(idx \+ 1\)\] = parseFloat\(s\.value\); \}\);/);
+  assert.match(source, /const hasPans = Object\.values\(pans\)\.some\(\(v\) => v !== 0\.5\);/);
+  assert.match(source, /pans: hasPans \? pans : \{\}/);
+});
+
+test('DiGiCo: a muted channel hidden from its mix is let go, and the engineer can raise it; shown again, the mute is back', () => {
+  const h = serverHarness();
+  h.echo({ address: level(2), args: [-12] });
+  h.send({ type: 'set-mute', aux: 1, ch: 2, muted: true });
+  h.clock.advance(10);
+  const minus150 = (from) => h.ports.at(-1).sent.slice(from).filter(m => m.address === level(2) && m.args[0] === -150).length;
+  // Settings hides ch 2: its send goes back to where it was
+  let mark = h.ports.at(-1).sent.length;
+  h.run("applyConfigLive({ ...serverCfg, channelOverrides: { 2: { enabled: false } } })");
+  h.clock.advance(500);
+  assert.ok(h.ports.at(-1).sent.slice(mark).some(m => m.address === level(2) && m.args[0] === -12), 'released to its level');
+  // The engineer raises it on the desk: left there
+  mark = h.ports.at(-1).sent.length;
+  h.echo({ address: level(2), args: [-6] });
+  h.clock.advance(500);
+  assert.equal(minus150(mark), 0, 'not pulled back to -inf');
+  assert.equal(h.cached(level(2)), -6);
+  // Shown again: the mute comes back with it
+  mark = h.ports.at(-1).sent.length;
+  h.run("applyConfigLive({ ...serverCfg, channelOverrides: {} })");
+  h.clock.advance(500);
+  assert.ok(minus150(mark) > 0, 'muted again');
+});
+
+test('the offline Ear Scene editor saves the stored values with only the moved channels changed, and waits for them', () => {
+  const source = read('src/mixer/mixer.js');
+  assert.match(source, /if \(!snapshotEditStored\) return; \/\/ its values haven't come yet/);
+  assert.match(source, /const values = \{ \.\.\.snapshotEditStored \};\n  for \(const ch of snapshotEditMoved\) values\[String\(ch\)\] = snapshotEditValues\[ch\];/);
+  assert.match(source, /document\.getElementById\('snapshotEditSaveBtn'\)\.disabled = true; \/\/ until its values come/);
+});
+
+test('page fixes: a team member\'s FOH layout isn\'t saved over the browser\'s, the channel panel asks again after a reconnect, the Ear Scene lock follows a snapshot changed meanwhile', () => {
+  const layout = read('src/mixer/foh-layout.js');
+  const load = layout.slice(layout.indexOf('    load(saved) {'), layout.indexOf('    setStatus(text)'));
+  assert.ok(load.includes('apply();') && !/save\(\)/.test(load), 'load() shows it without saving');
+  assert.match(read('src/mixer/console.js'), /window\.channelPanel\?\.reopen\(\);/);
+  assert.match(read('src/mixer/console-channel.js'), /function reopen\(\) \{\n    if \(channel === null\) return;/);
+  assert.match(read('src/mixer/mixer.js'), /if \(currentSnapshot !== snapshotWas\) \{ sceneDirty = false; sceneLocked = hasSavedScene\(\); \}/);
+});
+
+test('the Custom Pages editor keeps pages with unsaved changes when it draws again, and Settings keeps the same editor', () => {
+  const editor = read('src/windows/settings/custom-pages.js');
+  assert.match(editor, /const kept = \[\.\.\.list\.querySelectorAll\('\.custom-pages-page'\)\]\.filter\(\(c\) => c\.dirty\);/);
+  assert.match(editor, /list\.append\(keptById\.get\(p\.id\) \|\| pageCard\(p\)\)/);
+  assert.match(read('src/windows/settings/settings.js'), /\(customPagesEditor \|\|= window\.renderCustomPagesEditor\(\)\)/);
+});
+
+test('page fixes (2026-12-14): wireless stops while hidden, timers on a steady clock, Settings save quirks, Companion size', () => {
+  const wireless = read('src/mixer/foh-wireless.js');
+  assert.match(wireless, /if \(!document\.hidden\) timer = setInterval\(refresh, REFRESH_MS\)/, 'the Wireless card only asks while the page shows');
+  assert.doesNotMatch(wireless, /^\s*setInterval\(refresh, REFRESH_MS\);/m);
+  const timers = read('src/mixer/plugin-timers.js');
+  assert.match(timers, /every - \(Date\.now\(\) - started\)/, 'timers asked on a steady clock, not a second after each answer');
+  const settings = read('src/windows/settings/settings.js');
+  assert.match(settings, /channelOverrides = \{\};\n  loadedOverrides\.channel = \{\};[\s\S]{0,200}initChannelOrder\(\);/, 'Reset Layout puts the order back too');
+  assert.match(settings, /for \(const id of \['smaartMetric', 'smaartLiveMetric'\]\) delete \$\(id\)\.dataset\.touched;\n  \/\/ This is now the baseline/, 'after a save, FOH Home’s SPL reading stands again');
+  assert.match(settings, /fresh\.dliveMixLayout \|\| \[\]\) !== loadedMixLayout/, 'Settings doesn’t save old mix numbers over moved ones');
+  assert.match(read('src/mixer/foh-layout.js'), /id === 'companion' && innerWidth < COMPANION_NARROW \? \[16, 40\]/, 'Companion starts wider on a narrow screen');
+});

@@ -308,3 +308,64 @@ test('a solo made before the console answers: released, the sends come back on (
   assert.equal(fake.state.get('/ch/04/mix/03/on'), 0, 'VOX, off on the console, stays off');
   a.close();
 });
+
+test('an unmute the console couldn\'t be sent before JPMixer stopped reaches it the next time JPMixer connects', async (t) => {
+  const fake = fakeM32();
+  await new Promise((r) => fake.sock.bind(0, '127.0.0.1', r));
+  let connected = null;
+  server.setConsoleStatusCallback((s) => { connected = s; });
+  const cfg = { serverPort: 18252, deskIp: '127.0.0.1', m32Port: fake.sock.address().port, channels: 4, auxes: 4 };
+  const keptFile = path.join(process.env.JPM_TEST_USERDATA, 'm32-unsent-releases.json');
+  server.start(cfg);
+  t.after(async () => { await server.stop(); fake.sock.close(); });
+  assert.ok(await until(() => connected === true, 6000));
+  const a = phone(cfg.serverPort);
+  await a.opened;
+  a.send(JSON.stringify({ type: 'set-mute', aux: 3, ch: 1, muted: true }));
+  assert.ok(await until(() => fake.state.get('/ch/01/mix/03/on') === 0, 5000), 'muted: the send is off');
+  // The console drops off, the musician unmutes, and JPMixer restarts
+  fake.silent = true;
+  assert.ok(await until(() => connected === false, 10000));
+  a.send(JSON.stringify({ type: 'set-mute', aux: 3, ch: 1, muted: false }));
+  await wait(200);
+  a.close();
+  await server.stop();
+  assert.equal(fake.state.get('/ch/01/mix/03/on'), 0, 'it couldn\'t reach the console');
+  assert.ok(fs.existsSync(keptFile), 'kept for later');
+  // Back: JPMixer starts again and connects, and the unmute goes out
+  server.start(cfg);
+  fake.silent = false;
+  assert.ok(await until(() => connected === true, 8000));
+  assert.ok(await until(() => fake.state.get('/ch/01/mix/03/on') === 1, 5000), 'the unmute landed');
+  assert.ok(!fs.existsSync(keptFile), 'and isn\'t kept any more');
+  assert.equal(fake.state.get('/ch/04/mix/03/on'), 0, 'VOX, off on the console, stays off');
+});
+
+test('a muted or soloed channel hidden from its mix is let go; shown again, it\'s back', async (t) => {
+  const fake = fakeM32();
+  await new Promise((r) => fake.sock.bind(0, '127.0.0.1', r));
+  let connected = null;
+  server.setConsoleStatusCallback((s) => { connected = s; });
+  const cfg = { serverPort: 18253, deskIp: '127.0.0.1', m32Port: fake.sock.address().port, channels: 4, auxes: 4 };
+  server.start(cfg);
+  t.after(async () => { await server.stop(); fake.sock.close(); });
+  assert.ok(await until(() => connected === true, 6000));
+  await wait(1500); // its sends read
+  const a = phone(cfg.serverPort);
+  await a.opened;
+  const on = (ch) => fake.state.get(`/ch/0${ch}/mix/03/on`);
+  a.send(JSON.stringify({ type: 'set-mute', aux: 3, ch: 1, muted: true }));
+  assert.ok(await until(() => on(1) === 0), 'muted');
+  server.applyConfigLive({ ...cfg, channelOverrides: { 1: { enabled: false } } });
+  assert.ok(await until(() => on(1) === 1), 'hidden: back on');
+  server.applyConfigLive(cfg);
+  assert.ok(await until(() => on(1) === 0), 'shown: muted again');
+  // A solo on ch 2 holds ch 3 off; ch 2 hidden, ch 3 comes back (ch 1's mute stays)
+  a.send(JSON.stringify({ type: 'set-solo', aux: 3, ch: 2, soloed: true }));
+  assert.ok(await until(() => on(3) === 0), 'soloed: the rest off');
+  server.applyConfigLive({ ...cfg, channelOverrides: { 2: { enabled: false } } });
+  assert.ok(await until(() => on(3) === 1), 'the hidden solo no longer holds the mix');
+  assert.equal(on(1), 0, 'ch 1 still muted');
+  assert.equal(on(4), 0, 'VOX, off on the console, stays off');
+  a.close();
+});

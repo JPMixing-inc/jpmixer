@@ -89,6 +89,17 @@ async function main() {
   assert.equal(received[0].args, true);
   console.log('ok - set-mute sends a real KLANG mute message, not a fake -inf level');
 
+  // ── The muted channel hidden from its mix: taken off the processor; shown: on again ──
+  received.length = 0;
+  server.applyConfigLive({ serverPort, klangIp: '127.0.0.1', klangPort: mockPort, channels: 8, auxes: 4, deskIp: '', channelOverrides: { 2: { enabled: false } } });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(received.filter(m => m.address === '/Kf/ui/1/ch/2/mute').map(m => m.args), [false], 'hidden: unmuted on the processor');
+  received.length = 0;
+  server.applyConfigLive({ serverPort, klangIp: '127.0.0.1', klangPort: mockPort, channels: 8, auxes: 4, deskIp: '' });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(received.filter(m => m.address === '/Kf/ui/1/ch/2/mute').map(m => m.args), [true], 'shown: muted again');
+  console.log('ok - a muted channel hidden from its mix is let go, and muted again when it\'s shown');
+
   // ── request-aux-levels replays JPMixer's own last-sent values ──────────
   const levelsBack = await new Promise((resolve) => {
     const collected = [];

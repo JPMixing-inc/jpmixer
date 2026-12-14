@@ -81,6 +81,16 @@ async function main() {
   assert.deepEqual(received[0], { address: '/ch/2/send/1/lvl', args: -11 });
   console.log('ok - a fader move sends the exact WING send-level message (mix=aux=bus, ch=channel)');
 
+  // ── Another phone gets only the address and value, not the sender's object ─
+  const other = new WebSocket(`ws://127.0.0.1:${serverPort}`);
+  await new Promise((resolve) => other.on('message', (m) => { if (JSON.parse(m).config) resolve(); }));
+  const relayed = new Promise((resolve) => other.on('message', (m) => { const j = JSON.parse(m); if (j.address === '/Input_Channels/2/Aux_Send/1/send_level') resolve(j); }));
+  ws.send(JSON.stringify({ address: '/Input_Channels/2/Aux_Send/1/send_level', args: [-11], config: { aux: [], channels: [] }, type: 'device-presets' }));
+  assert.deepEqual(await relayed, { address: '/Input_Channels/2/Aux_Send/1/send_level', args: [-11] });
+  other.close();
+  await new Promise((r) => setTimeout(r, 150)); // its write to the console lands before the next check counts
+  console.log('ok - a fader move reaches other phones as just its address and value');
+
   // ── Pan move -> real per-send pan message, scaled from 0..1 to WING's -100..100 ──
   received.length = 0;
   ws.send(JSON.stringify({ address: '/Input_Channels/2/Aux_Send/1/send_pan', args: [0] })); // full left
@@ -99,6 +109,17 @@ async function main() {
   assert.equal(received[1].address, '/ch/2/send/1/on');
   assert.equal(received[1].args, 0); // on=0 means silenced
   console.log('ok - set-mute checks the send is on, then sends a real WING send.on=0 message, not a fake -inf level');
+
+  // ── The muted channel hidden from its mix: let go; shown again: muted ───
+  received.length = 0;
+  server.applyConfigLive({ serverPort, deskIp: '127.0.0.1', wingPort: mockPort, channels: 8, auxes: 4, channelOverrides: { 2: { enabled: false } } });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(received.some(m => m.address === '/ch/2/send/1/on' && m.args === 1), 'hidden: the send back on');
+  received.length = 0;
+  server.applyConfigLive({ serverPort, deskIp: '127.0.0.1', wingPort: mockPort, channels: 8, auxes: 4 });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(received.some(m => m.address === '/ch/2/send/1/on' && m.args === 0), 'shown: off again');
+  console.log('ok - a muted channel hidden from its mix is let go, and muted again when it\'s shown');
 
   // ── request-aux-levels replays JPMixer's own last-sent values ──────────
   const levelsBack = await new Promise((resolve) => {

@@ -55,6 +55,7 @@ const { mountPerformerAssignments } = require('./performer-assignments');
 const { mountFoh } = require('./foh');
 const { KlangClient } = require('./klang-client');
 const { createPacedWriter } = require('./paced-writer');
+const { unsentReleases } = require('./unsent-releases');
 // Recalls and presets go through this — see paced-writer.js. Mute/solo are
 // urgent; a musician's own fader/pan move stays direct.
 const pacer = createPacedWriter();
@@ -108,6 +109,10 @@ const soloState   = {};        // soloState[aux][ch]
 // "mute|solo:ch:aux" -> when. Sent again when the processor is back; one made
 // during a drop used to be lost, leaving the channel muted.
 const recentReleases = new Map();
+// Mutes/solos taken off that couldn't reach the processor before JPMixer
+// stopped (a quit, or a Save & Apply restart, while it was away): kept in a
+// file and sent the next time it's reachable (see unsent-releases.js)
+const keptReleases = unsentReleases('klang', (type, detail) => logEvent(type, detail));
 
 function levelKey(ch, aux) { return `${ch}:${aux}`; }
 
@@ -209,7 +214,10 @@ function sendMute(auxRaw, chRaw, on) {
   if (isNaN(aux) || aux < 1 || aux > auxMax || isNaN(ch) || ch < 1 || ch > chMax) return false;
   if (!muteState[aux]) muteState[aux] = {};
   muteState[aux][ch] = !!on;
-  pacer.write(`mute:${ch}:${aux}`, () => klang && klang.setMute(aux, ch, on), true);
+  // On the processor only while the mix's phones show the channel (see
+  // applyConfigLive): a hidden one has no mute or solo there
+  const live = !!on && shared.channelOnMix(serverCfg, aux, ch);
+  pacer.write(`mute:${ch}:${aux}`, () => klang && klang.setMute(aux, ch, live), true);
   if (on) recentReleases.delete(`mute:${ch}:${aux}`); else recentReleases.set(`mute:${ch}:${aux}`, Date.now());
   applyMuteSolo(aux);
   return true;
@@ -221,7 +229,8 @@ function sendSolo(auxRaw, chRaw, on) {
   if (isNaN(aux) || aux < 1 || aux > auxMax || isNaN(ch) || ch < 1 || ch > chMax) return false;
   if (!soloState[aux]) soloState[aux] = {};
   soloState[aux][ch] = !!on;
-  pacer.write(`solo:${ch}:${aux}`, () => klang && klang.setSolo(aux, ch, on), true);
+  const live = !!on && shared.channelOnMix(serverCfg, aux, ch);
+  pacer.write(`solo:${ch}:${aux}`, () => klang && klang.setSolo(aux, ch, live), true);
   if (on) recentReleases.delete(`solo:${ch}:${aux}`); else recentReleases.set(`solo:${ch}:${aux}`, Date.now());
   applyMuteSolo(aux);
   return true;
@@ -307,6 +316,7 @@ function start(cfg) {
   Object.keys(muteState).forEach(k => delete muteState[k]);
   Object.keys(soloState).forEach(k => delete soloState[k]);
   recentReleases.clear();
+  keptReleases.load();
 
   const appExpress = express();
   require('./access').mountOneTimeLinks(appExpress); // a browser opened from Settings: this computer's pass
@@ -357,6 +367,8 @@ function start(cfg) {
     ws.on('message', shared.guarded(logEvent, (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch (_) { return; }
+      msg = shared.tidyMessage(msg);
+      if (!msg) return;
 
       if (msg.type === 'pong') { ws._lastPong = Date.now(); return; }
       // The Console Controller's messages (here, the ‹ › scene buttons) need its code (Settings → Pages)
@@ -464,7 +476,9 @@ function start(cfg) {
       // upper bound on ch/aux, and Infinity/huge dB values were sent as-is.
       if (ch > (serverCfg.channels || 48) || aux > (serverCfg.auxes || 16)) return;
       const val = kind === 'pan' ? Math.max(0, Math.min(1, rawVal)) : Math.max(-150, Math.min(10, rawVal));
-      oscMsg.args = [val, ...oscMsg.args.slice(1)];
+      // Only the address and the value go on to the other pages: the phone's
+      // whole object used to, so a field added to it (a "config") reached them all
+      const out = { address: oscMsg.address, args: [val] };
 
       const key = levelKey(ch, aux);
 
@@ -472,7 +486,7 @@ function start(cfg) {
         panCache.set(key, val);
         pacer.cancel(`pan:${ch}:${aux}`); // supersedes a queued recall write
         klang && klang.setPan(aux, ch, sliderToAzimuth(val));
-        broadcastToClients(oscMsg, ws);
+        broadcastToClients(out, ws);
         ws._lastActivityAt = Date.now();
         shared.broadcastActivity(connections, { type: 'device-activity', deviceId: ws._deviceId || null, aux, channel: ch, kind: 'pan', direction: val < 0.5 ? 'left' : val > 0.5 ? 'right' : null }, ws);
         return;
@@ -482,7 +496,7 @@ function start(cfg) {
       levelCache.set(key, val);
       pacer.cancel(`gain:${ch}:${aux}`); // supersedes a queued recall write
       klang && klang.setGain(aux, ch, val);
-      broadcastToClients(oscMsg, ws);
+      broadcastToClients(out, ws);
 
       ws._lastActivityAt = Date.now();
       let direction = null;
@@ -597,22 +611,34 @@ async function checkReachable(first) {
   // Back after a drop: a processor that restarted has no mutes or solos;
   // phones still show theirs. Send them all again.
   if (alive && wasDown) {
-    for (const [aux, chans] of Object.entries(muteState)) for (const [ch, on] of Object.entries(chans)) if (on) pacer.write(`mute:${ch}:${aux}`, () => klang && klang.setMute(Number(aux), Number(ch), true), true);
-    for (const [aux, chans] of Object.entries(soloState)) for (const [ch, on] of Object.entries(chans)) if (on) pacer.write(`solo:${ch}:${aux}`, () => klang && klang.setSolo(Number(aux), Number(ch), true), true);
+    for (const [aux, chans] of Object.entries(muteState)) for (const [ch, on] of Object.entries(chans)) if (on && shared.channelOnMix(serverCfg, aux, ch)) pacer.write(`mute:${ch}:${aux}`, () => klang && klang.setMute(Number(aux), Number(ch), true), true);
+    for (const [aux, chans] of Object.entries(soloState)) for (const [ch, on] of Object.entries(chans)) if (on && shared.channelOnMix(serverCfg, aux, ch)) pacer.write(`solo:${ch}:${aux}`, () => klang && klang.setSolo(Number(aux), Number(ch), true), true);
     // And the ones switched off while it was gone
     for (const key of recentReleases.keys()) {
       const [kind, ch, aux] = key.split(':');
       const state = kind === 'mute' ? muteState : soloState;
-      if (state[aux]?.[ch]) continue;
+      if (state[aux]?.[ch] && shared.channelOnMix(serverCfg, aux, ch)) continue; // on again since (a hidden one stays off)
       pacer.write(key, () => klang && (kind === 'mute' ? klang.setMute(Number(aux), Number(ch), false) : klang.setSolo(Number(aux), Number(ch), false)), true);
     }
     recentReleases.clear();
+  }
+  // And those that couldn't reach it before JPMixer last stopped
+  if (alive) {
+    const chMax = serverCfg.channels || 48, auxMax = serverCfg.auxes || 16;
+    for (const key of keptReleases.take()) {
+      const [kind, chStr, auxStr] = key.split(':');
+      const ch = Number(chStr), aux = Number(auxStr);
+      if (!(kind === 'mute' || kind === 'solo') || ch < 1 || ch > chMax || aux < 1 || aux > auxMax) continue;
+      if ((kind === 'mute' ? muteState : soloState)[aux]?.[ch]) continue; // on again since
+      pacer.write(key, () => klang && (kind === 'mute' ? klang.setMute(aux, ch, false) : klang.setSolo(aux, ch, false)), true);
+    }
   }
 }
 
 function stop() {
   if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
   if (reachTimer) { clearInterval(reachTimer); reachTimer = null; }
+  const linkWasUp = consoleConnected;
   consoleConnected = false;
   // Release every mute and solo JPMixer set. start() forgets this state, so
   // leaving them on the console stranded channels silent while phones showed
@@ -620,12 +646,16 @@ function stop() {
   pacer.flush(); // queued writes are the state people asked for
   let closed = Promise.resolve();
   if (klang) {
+    const unsent = [...recentReleases.keys()];
     for (const [aux, chans] of Object.entries(muteState)) {
-      for (const [ch, on] of Object.entries(chans)) if (on) klang.setMute(Number(aux), Number(ch), false);
+      for (const [ch, on] of Object.entries(chans)) if (on) { klang.setMute(Number(aux), Number(ch), false); unsent.push(`mute:${ch}:${aux}`); }
     }
     for (const [aux, chans] of Object.entries(soloState)) {
-      for (const [ch, on] of Object.entries(chans)) if (on) klang.setSolo(Number(aux), Number(ch), false);
+      for (const [ch, on] of Object.entries(chans)) if (on) { klang.setSolo(Number(aux), Number(ch), false); unsent.push(`solo:${ch}:${aux}`); }
     }
+    // The processor away: those writes, and the releases still waiting for
+    // it, are kept for the next time JPMixer reaches it
+    keptReleases.save(linkWasUp ? [] : unsent);
     // Close on the next turn: UDP sends queued in this tick are dropped if
     // the socket closes now (measured on DiGiCo — see osc-server.js's stop()).
     const closing = klang;
@@ -661,8 +691,21 @@ function getAuxNames() { return {}; } // no live aux-name source for KLANG in th
 // serverCfg when it runs, so swapping it in and re-sending the layout is
 // enough; phones refill their faders from levelCache, nothing goes to the desk.
 function applyConfigLive(cfg) {
+  // KLANG mutes and solos on the processor itself: a muted or soloed channel
+  // hidden from its mix is taken off there (nobody could see it to do it,
+  // and a solo held the rest of the mix silent), and put back when it's shown
+  const shownBefore = [];
+  for (const [kind, state] of [['mute', muteState], ['solo', soloState]]) {
+    for (const [aux, chans] of Object.entries(state)) for (const [ch, on] of Object.entries(chans)) if (on) shownBefore.push([kind, Number(aux), Number(ch), shared.channelOnMix(serverCfg, aux, ch)]);
+  }
   serverCfg = cfg;
   logEvent('config-live', `pushed to ${connections.length} clients`);
+  for (const [kind, aux, ch, was] of shownBefore) {
+    const shown = shared.channelOnMix(serverCfg, aux, ch);
+    if (shown === was) continue;
+    pacer.write(`${kind}:${ch}:${aux}`, () => klang && (kind === 'mute' ? klang.setMute(aux, ch, shown) : klang.setSolo(aux, ch, shown)), true);
+    if (!shown) recentReleases.set(`${kind}:${ch}:${aux}`, Date.now()); else recentReleases.delete(`${kind}:${ch}:${aux}`);
+  }
   if (!wss) return;
   const msg = JSON.parse(buildConfig());
   msg.config.liveUpdate = true;

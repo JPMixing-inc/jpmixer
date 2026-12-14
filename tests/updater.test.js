@@ -134,3 +134,38 @@ test('the update dialog shows release notes as plain text, not the HTML and Mark
   assert.equal(updater.releaseSummary('## What’s new\n\nFaster mutes.'), 'Faster mutes.', 'the dialog says "What\'s new" already');
   assert.ok(updater.releaseSummary('word '.repeat(300)).length <= 601, 'long notes are cut short');
 });
+
+test('update downloads left from earlier than an hour ago are removed; a newer one and anything else stay', () => {
+  const fsx = require('fs'), osx = require('os'), px = require('path');
+  const dir = fsx.mkdtempSync(px.join(osx.tmpdir(), 'jpm-leftovers-'));
+  try {
+    const make = (name, ageMs) => { const p = px.join(dir, name); fsx.mkdirSync(p); fsx.writeFileSync(px.join(p, 'JPMixer-Setup.exe'), 'x'); const t = new Date(Date.now() - ageMs); fsx.utimesSync(p, t, t); return p; };
+    const old = make('jpmixer-update-Ab12Cd', 3 * 3600e3);
+    const fresh = make('jpmixer-update-Zz99Yy', 60e3);
+    const other = make('jpmixer-abc123', 3 * 3600e3);
+    assert.equal(updater.removeOldWorkDirs(Date.now(), dir), 1);
+    assert.equal(fsx.existsSync(old), false);
+    assert.equal(fsx.existsSync(fresh), true, 'one an update may still be using');
+    assert.equal(fsx.existsSync(other), true, 'not an update download');
+  } finally { fsx.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a release that needs a newer macOS: its notes say so, versions compare as macOS numbers, Darwin maps to macOS', () => {
+  assert.equal(updater.neededMacOS('JPMixer 2.1.0\n\nRequires macOS 13 or newer.'), '13');
+  assert.equal(updater.neededMacOS('requires macOS 13.5 or later'), '13.5');
+  assert.equal(updater.neededMacOS('Fixes for the FOH card.'), null);
+  assert.equal(updater.versionAtLeast('12.7.4', '13'), false);
+  assert.equal(updater.versionAtLeast('13.0', '13.0'), true);
+  assert.equal(updater.versionAtLeast('14.2.1', '13'), true);
+  assert.equal(updater.versionAtLeast('10.15.7', '11'), false);
+  const getSystemVersion = process.getSystemVersion;
+  delete process.getSystemVersion; // plain Node: from Darwin's version
+  try {
+    assert.equal(updater.macOSVersion('21.6.0'), '12');
+    assert.equal(updater.macOSVersion('22.1.0'), '13');
+    assert.equal(updater.macOSVersion('19.6.0'), '10.15');
+  } finally { if (getSystemVersion) process.getSystemVersion = getSystemVersion; }
+  const err = updater.needsNewerMac('2.1.0', '13.0', '12.7');
+  assert.equal(err.code, 'NEEDS_NEWER_MAC');
+  assert.match(err.message, /needs macOS 13\.0 or newer, and this Mac has macOS 12\.7/);
+});

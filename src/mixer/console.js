@@ -98,6 +98,7 @@ function connect() {
     document.getElementById('conConnectionLabel').textContent = 'Server connected';
     resetHeartbeat();
     sock.send(JSON.stringify({ type: 'request-console-state' }));
+    window.channelPanel?.reopen(); // an open channel panel asks for its channel again
   });
 
   sock.addEventListener('close', () => {

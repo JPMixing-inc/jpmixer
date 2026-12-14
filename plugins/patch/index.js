@@ -201,23 +201,24 @@ module.exports = async (jp) => {
       ...(s.doubles || []).slice(0, 6).map((d) => ({ label: str(d, 40), value: 'patched twice', color: 'red' })),
       ...phantomOff(all).slice(0, 6).map((x) => ({ label: str(`${srcText(x.data.src)}`, 40), value: `needs 48V · off`, color: 'yellow' })),
     ];
+    // Open Patch and Find right under the count: a card draws its rows first
+    // and its buttons last, so on a big patch (a dozen boxes and warnings)
+    // Open Patch sat below the bottom of the card. The boxes and warnings
+    // are sections after them now.
     const card = {
       value: `${s.patched}`,
       unit: `of ${s.ports}`,
       label: 'sockets patched',
       color: warn.length ? 'yellow' : s.patched === s.ports ? 'green' : '',
-      rows: [
-        ...(s.boxes || []).slice(0, 12).map((b) => ({ label: str(b.name, 40), value: `${b.patched} / ${b.ports}` })),
-        ...warn,
-      ],
       input: { id: 'find', placeholder: 'Channel number, name or socket', button: 'Find' },
       // Opens the Patch page (JPMixer 2.0.21 and later; earlier ones send it here, and it's ignored)
       buttons: [{ id: 'open', label: 'Open Patch', page: true }],
+      sections: [],
       note: jp.settings.locked ? 'The patch is locked.' : '',
     };
     if (find) {
       const hits = found(find.q);
-      card.sections = [{
+      const section = {
         title: `Find: ${str(find.q, 30)}`,
         rows: hits.length
           ? hits.slice(0, 12).map((x) => ({
@@ -226,9 +227,12 @@ module.exports = async (jp) => {
           }))
           : [{ label: 'Nothing patched matches that.', value: '' }],
         buttons: [{ id: 'clear', label: 'Done' }],
-      }];
-      if (hits.length > 12) card.sections[0].rows.push({ label: `…and ${hits.length - 12} more`, value: '' });
+      };
+      if (hits.length > 12) section.rows.push({ label: `…and ${hits.length - 12} more`, value: '' });
+      card.sections.push(section);
     }
+    if (warn.length) card.sections.push({ title: 'Check', rows: warn });
+    card.sections.push({ title: 'Stage boxes', rows: (s.boxes || []).slice(0, 12).map((b) => ({ label: str(b.name, 40), value: `${b.patched} / ${b.ports}` })) });
     jp.card.show(card);
   }
   jp.card.onPress(({ button, text }) => {
@@ -311,7 +315,11 @@ module.exports = async (jp) => {
   async function recount() {
     try {
       const rev = patch.rev;
-      lastConsole = await consoleNow();
+      // No answer (null) keeps what's known: changes only come when the
+      // console's data changes, so the card's names and 48V warnings stayed
+      // gone until then
+      const now = await consoleNow();
+      if (now) lastConsole = now;
       const summary = countPatch(patch.boxes, library, lastConsole);
       if (patch.rev !== rev || JSON.stringify(summary) === JSON.stringify(patch.summary)) return;
       if (loadFailed && patch.rev === 0) return; // nothing of the person's to count yet

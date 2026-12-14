@@ -7,6 +7,13 @@ const presets = require('./presets');
 const autoBackup = require('./auto-backup');
 let cached = null, pending = null, cacheKey = null, expires = 0;
 const personKey = id => 'pco-person:' + id;
+// Linking copies a phone's mixes, after a safety backup. Any phone on the
+// network can ask, so the backup is written at most once every few minutes
+// (one from minutes ago still has everything: linking only adds mixes).
+// Backups are only pruned after a month, so a phone asking over and over
+// could otherwise fill the disk.
+const LINK_BACKUP_EVERY_MS = 5 * 60 * 1000;
+let lastLinkBackup = 0;
 
 function buildAssignments(members, mapping, auxCount, overrides, includeUnconfirmed, day) {
   const people = new Map();
@@ -60,10 +67,13 @@ function mountPerformerAssignments(app) {
       const id = personKey(person.personId);
       if (req.body.copyExisting === true) {
         const source = req.body.deviceId;
-        if (typeof source !== 'string' || !source || source.startsWith('pco-person:')) return res.json({ ok: false, error: 'Choose this phone’s original saved mixes to link.' });
+        if (typeof source !== 'string' || !source || source.length > 200 || source.startsWith('pco-person:')) return res.json({ ok: false, error: 'Choose this phone’s original saved mixes to link.' });
         const bucket = presets.getByDevice(source);
         if (Object.keys(bucket).length) {
-          await autoBackup.writeBackup('before-person-link');
+          if (Date.now() - lastLinkBackup >= LINK_BACKUP_EVERY_MS) {
+            await autoBackup.writeBackup('before-person-link');
+            lastLinkBackup = Date.now();
+          }
           const copied = Object.create(null);
           for (const [name, mix] of Object.entries(bucket)) copied[name] = { ...mix, owner: person.name };
           const result = presets.importMixes({ [id]: copied });
@@ -74,4 +84,4 @@ function mountPerformerAssignments(app) {
     } catch { res.json({ ok: false, error: 'Could not link saved mixes. Your existing mixes are still available.' }); }
   });
 }
-module.exports = { buildAssignments, roster, personKey, mountPerformerAssignments };
+module.exports = { buildAssignments, roster, personKey, mountPerformerAssignments, _resetLinkBackup: () => { lastLinkBackup = 0; } };

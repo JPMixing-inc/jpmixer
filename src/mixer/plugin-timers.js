@@ -3,7 +3,8 @@
 // Plugins' running timers (a ProPresenter countdown, say), at the top of the
 // page: on the Green Room screen next to the clock, on the Home pages as a
 // strip under the header. From /plugin-timers (plugins.js), checked every
-// second; nothing shows while no timer is running. A timer past zero is red.
+// second (twice while one shows); nothing shows while no timer is running.
+// A timer past zero is red.
 (() => {
   const greenRoom = document.querySelector('.gr-top');
   const header = document.querySelector('.fh-header');
@@ -40,14 +41,19 @@
     });
   }
 
+  // Asked twice a second while a timer shows, from when each ask started:
+  // once a second, after each answer, came round every second and a bit, so
+  // a countdown stepping each second now and then jumped two
   let timer = null;
   async function poll() {
     clearTimeout(timer);
+    const started = Date.now();
     try {
       const res = await fetch('/plugin-timers', { cache: 'no-store' });
       if (res.ok) render(((await res.json()).timers) || []);
     } catch (_) { /* JPMixer restarting; keep what's showing */ }
-    if (!document.hidden) timer = setTimeout(poll, 1000);
+    const every = box.hidden ? 1000 : 500;
+    if (!document.hidden) timer = setTimeout(poll, Math.max(100, every - (Date.now() - started)));
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
   poll();
