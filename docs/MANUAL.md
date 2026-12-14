@@ -7,7 +7,7 @@
 
 # JPMixer User Manual
 
-**Version 2.0.21 · November 2026**
+**Version 2.0.22 · December 2026**
 
 Setting up and running JPMixer: personal monitor mixes on every musician’s phone, tools for the monitor and FOH engineers, and a Home page for every production station, all driven by your console and your Planning Center schedule.
 
@@ -205,7 +205,7 @@ DiGiCo gives JPMixer the most: live names and counts, per-send pan, the built-in
 4. Turn on **Use TLS/SSL** and enter the **User profile** (its number, 1–32, as the console lists it) and password only if MIDI/TCP is in Secure Mode on the console.
 5. Leave **MIDI/TCP Port Override** at `0`. If the console doesn’t answer, try `51328`.
 
-The dLive MixRack accepts many connections at once, so JPMixer runs alongside Director, MixPad and other remotes. JPMixer reads channel and mix names, finds which mono and stereo aux mixes the show has, and runs the Console Controller. Leave **Listen for live send-level updates** and **Poll send levels as a backup** on.
+The dLive MixRack accepts many connections at once, so JPMixer runs alongside Director, MixPad and other remotes. JPMixer reads channel and mix names, finds which mono and stereo aux mixes the show has, and runs the Console Controller. If the show’s mixes change (a new show, or a changed bus setup), each mix’s name, channel list, Ear Scenes, Planning Center person and wireless mic follow it to its new number. Settings for a mix the show no longer has are kept aside and come back with it (from 2.0.22). Leave **Listen for live send-level updates** and **Poll send levels as a backup** on.
 
 - **Mutes use the send’s own on/off.** A musician’s mute switches that send off on the console, and its level stays as it was, so nothing has to be put back. A send the console already has off stays off when it’s unmuted. If the engineer switches a muted send on, JPMixer switches it off again and keeps it on for the unmute. If your console doesn’t take it, turn off **Mute with the send’s on/off** under Advanced send-level updates: mutes then take the send to −∞ and put its level back, as on DiGiCo.
 - **Pan on stereo mixes.** dLive’s MIDI control has no pan for a send, so JPMixer pans the stereo mixes the way dLive’s own apps (dLive4You) do. It finds everything by itself: which mixes are mono and which stereo, and where each one sits in the show’s bus layout, however many there are. It checks each stereo mix against the send levels MIDI reads, and looks for a mix by those levels if it isn’t where the bus layout says; a mix that still doesn’t check out has no pan, and the rest of JPMixer works as usual. Mono mixes have no pan. **Pan on stereo mixes** is under Advanced send-level updates; turn it off if a dLive firmware update stops it working.
@@ -590,7 +590,7 @@ Each input shows a big reading (LAeq 10 unless you choose another) and a small l
 
 ### Plugins
 
-Plugins add things JPMixer doesn’t do itself, such as a card on FOH Home with a reading from another program or device. Everything to do with them is under **Settings → Plugins**. Each plugin runs on its own, so if one stops working, JPMixer and the console carry on. A plugin can’t read JPMixer’s settings or passwords, or open other programs.
+Plugins add things JPMixer doesn’t do itself, such as a card on FOH Home with a reading from another program or device. Everything to do with them is under **Settings → Plugins**. Each plugin runs on its own, so if one stops working, JPMixer and the console carry on. JPMixer keeps each plugin away from its settings and passwords and from other programs, but that isn’t a guarantee against a plugin written to get round it, so only turn on plugins from someone you trust.
 
 1. Under **Find plugins**, click **Install** on a plugin from JPMixer’s approved list. Each one says what it can do. To install one that isn’t on the list, use **Import plugin…** with its `.jpmplugin` or `.zip` file, drop the file on the page, or double-click it. These are labelled *Not reviewed*: only install them if you trust whoever made them.
 2. Each plugin gets its own tab under Plugins in the sidebar, and starts off. Turn it on there, fill in its settings, and click **Save & Apply**. If it shows cards, they appear on FOH Home (and on every Home page, if the plugin puts them there) and can be arranged like any other. A plugin’s card can have buttons: on FOH Home they need its access code, if one is set.
@@ -742,11 +742,11 @@ Protect your setup and everyone’s saved mixes on a schedule, keep copies, and 
 
 ### Automatic backups
 
-Turn on **Automatically back up** and choose how often: every day, 3 days, week, 2 weeks or month. Backups include console settings, channel and mix setup, My Mixes, Ear Scenes, Home page layouts, the Devices stage arrangement, the console names JPMixer remembers, and which plugins are on with their settings (from 2.0.19). Backups older than a month are deleted by themselves. **Show in Finder** opens the folder.
+Turn on **Automatically back up** and choose how often: every day, 3 days, week, 2 weeks or month. Backups include console settings, channel and mix setup, My Mixes, Ear Scenes, Home page layouts, the Devices stage arrangement, the console names JPMixer remembers, and which plugins are on with their settings (from 2.0.19), and the Patch plugin’s patch and the Custom Pages plugin’s pages (from 2.0.22). Backups older than a month are deleted by themselves. **Show in Finder** opens the folder.
 
 ### Export a backup
 
-**Export Backup…** saves everything to a file, for example before an update or to move JPMixer to a new computer. Leave **Include passwords and keys** off for a copy you will share. Restoring a backup without them keeps the ones already on that computer.
+**Export Backup…** saves everything to a file, for example before an update or to move JPMixer to a new computer. Leave **Include passwords and keys** off for a copy you will share. Restoring a backup without them keeps the ones already on that computer. A Custom Pages link opens its page like a password, so it’s left out too; a restored page keeps the link it has on that computer, or gets a new one.
 
 ### Load and restore
 

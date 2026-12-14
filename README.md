@@ -81,7 +81,20 @@
 
 <a id="new-in-2-0-15"></a>
 
-## 🆕 New in 2.0.21
+## 🆕 New in 2.0.22
+
+2.0.22 is a reliability and safety update from a full review of the code.
+
+- **Mute and solo:** a channel hidden from a mix no longer stays muted or soloed there, on every console. A mute or solo let go while the console was off is put back when it returns (M32, WING, KLANG), even after a restart.
+- **Ear Scenes:** a scene is only recalled when the console really changes snapshot, and saving with nothing loaded no longer empties one.
+- **dLive:** when the console's mixes change, each mix's name, channel list, Ear Scenes, Planning Center person and wireless mic follow it to its new number.
+- **Backups:** now include Patch's patch and Custom Pages' pages, and leave the dLive user name out of an export without passwords.
+- **Plugins:** JPMixer's own plugins update along with JPMixer, keeping their settings. A plugin stuck in a loop is stopped when JPMixer quits, and a failed plugin update puts the old copy back.
+- **Planning Center:** only service times decide which service is today, so a rehearsal doesn't switch services.
+- **Safety:** access codes are limited overall as well as per device, and very long names from phones are refused.
+- Patch 1.2.2 puts Find and Open Patch at the top of its card and can't be frozen by a damaged show file. Shure wireless 1.0.2 keeps its lists to a sensible size.
+
+### 2.0.21
 
 2.0.21 brings back a card that was stuck at the bottom of a Home page. A card that was off when the layout was saved (the Patch card before Patch 1.2.0) now moves into the first free spot when it turns on. The Patch card also gets an **Open Patch** button, and plugins can give their cards a button that opens their own page.
 
